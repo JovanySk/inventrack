@@ -21,7 +21,7 @@ data "aws_iam_policy_document" "github_confianza" {
     condition {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${var.github_repo}:environment:produccion"]
+      values   = ["${var.github_oidc_sub_prefix}:environment:produccion"]
     }
     # La rama se controla en GitHub: el ambiente "produccion" solo acepta despliegues desde main
     # (deployment branch policy). STS solo evalua aud y sub de los tokens de GitHub.

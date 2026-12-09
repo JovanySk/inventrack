@@ -56,3 +56,9 @@ variable "vpc_cidr" {
   type        = string
   default     = "10.20.0.0/16"
 }
+
+variable "github_oidc_sub_prefix" {
+  description = "Prefijo del claim sub de GitHub. El repo usa identificadores inmutables (usuario@id/repo@id), que impiden que un repo recreado con el mismo nombre herede el acceso. Ver: gh api repos/OWNER/REPO/actions/oidc/customization/sub"
+  type        = string
+  default     = "repo:JovanySk@169194834/inventrack@1221869413"
+}
