@@ -1,6 +1,6 @@
 # Runbook de operación: InvenTrack en AWS
 
-Procedimientos para atender cada alarma, los hallazgos de GuardDuty y las tareas de operación. Regla general: **primero restablecer el servicio, después buscar la causa de fondo y documentarla** (qué pasó, impacto, causa, acciones).
+Procedimientos para atender cada alarma, los hallazgos de GuardDuty y las tareas de operación. Regla general: **primero restablecer el servicio, después buscar la causa de fondo y documentarla** (qué pasó, impacto, causa, acciones). Ejemplo de postmortem sin culpables: [simulacros del 9 de diciembre de 2026](POSTMORTEM-simulacro-2026-12-09.md).
 
 Región: `us-east-2`. Las alarmas llegan por correo desde el tema SNS `inventrack-alarmas`, y cada una enlaza a su sección de este documento.
 
@@ -48,9 +48,12 @@ Salida completa de un despliegue: grupo `/inventrack/despliegues`, con el ID de 
 4. Si `/api/health` responde `"db":"error"`, ir a [base-de-datos](#base-de-datos).
 5. Si `caddy` no arranca o falla el certificado, revisar sus logs (grupo `/inventrack/caddy`) y que los puertos 80 y 443 sigan abiertos en el grupo `inventrack-web`.
 6. ¿Hubo un despliegue reciente? Regresar a la versión anterior (ver [Rollback manual](#despliegue-manual-y-rollback)).
-7. Al restablecer el servicio, escribir el postmortem.
+7. Si el contenedor de la app está detenido (`Exited`) y no hubo un despliegue reciente, redesplegar la versión actual: `aws ssm send-command ... --document-name inventrack-desplegar --parameters tag=$(aws ssm get-parameter --name /inventrack/image_tag --query Parameter.Value --output text)` (comando completo en [Despliegue manual y rollback](#despliegue-manual-y-rollback)). `restart: unless-stopped` no levanta un contenedor detenido a mano.
+8. Al restablecer el servicio, escribir el postmortem.
 
-> Nota: los datos de `Disponible` empiezan el 9 de diciembre de 2026 a las 03:50 (hora de México), con valor 0 hasta el periodo de las 04:30. Fue la puesta en marcha: la Lambda midió antes del primer despliegue (04:31) y recibía `Connection refused`. No fue una falla en producción.
+> **Probado el 9 de diciembre de 2026** con una caída simulada (`docker stop` del contenedor de la app a las 11:29:28 UTC): la alarma entró en ALARM a las 11:36:40 UTC (~7 min 12 s de detección, por la medición cada 5 minutos y los 2 periodos), llegó el correo, el redespliegue con el paso 7 terminó a las 11:38:07 UTC y la alarma regresó a OK a las 11:41:40 UTC con su correo de recuperación. Ver el [postmortem](POSTMORTEM-simulacro-2026-12-09.md#simulacro-1-sitio-caído).
+
+> Nota: los datos de `Disponible` empiezan el 9 de diciembre de 2026 a las 03:50 (hora de México; 09:50 UTC), con valor 0 hasta el periodo de las 04:30. Fue la puesta en marcha: la Lambda midió antes del primer despliegue (04:31; 10:31 UTC) y recibía `Connection refused`, así que la alarma estuvo en ALARM de 03:50 a 04:36 (09:50 a 10:36 UTC). No fue una falla en producción.
 
 ## errores-app
 
@@ -106,7 +109,7 @@ Aplica a `rds-cpu-alta`, `rds-espacio-bajo` y `rds-creditos-cpu-cobrados`.
 
 1. Ver el último intento: `journalctl -u inventrack-backup --since "2 days ago"` y `journalctl -u inventrack-backup-metric --since "3 hours ago"`.
 2. Ejecutar a mano: `/opt/inventrack/backup.sh`.
-3. Probar la restauración del último respaldo: `/opt/inventrack/restore.sh` (crea una base temporal, cuenta filas y la borra).
+3. Probar la restauración del último respaldo: `/opt/inventrack/restore.sh` (crea una base temporal, cuenta filas y la borra). Última prueba en producción: 9 de diciembre de 2026 a las 11:08 UTC, con `inventrack-20261209T103418Z.dump`: 52 productos, 7 categorías, 1010 movimientos de inventario y 3 usuarios; la base temporal se eliminó.
 4. En un servidor nuevo, mientras no exista el primer respaldo, las horas se cuentan desde `/var/lib/inventrack/instalado`. Si la alarma salta el primer día, revisar que el timer `inventrack-backup.timer` esté activo.
 
 ## credenciales-de-la-app-ses
@@ -172,7 +175,7 @@ Archivar el hallazgo solo cuando se haya resuelto o se haya confirmado que es es
 
 ## Despliegue manual y rollback
 
-El despliegue normal es automático con cada push a `main` (el workflow está listo, pero al 9 de diciembre de 2026 todavía no se ha ejecutado; la versión actual se desplegó con el primer comando de abajo). Para desplegar o regresar a mano una versión concreta (debe ser un SHA de 40 caracteres que exista en ECR):
+El despliegue normal es automático con cada push a `main` (primera ejecución correcta: [48289963467](https://github.com/JovanySk/inventrack/actions/runs/48289963467), 9 de diciembre de 2026, commit `f29edec`). Para desplegar o regresar a mano una versión concreta (debe ser un SHA de 40 caracteres que exista en ECR):
 
 ```bash
 # Desde una máquina con AWS CLI (igual que el workflow)
@@ -188,16 +191,30 @@ aws ssm send-command --instance-ids <id> --document-name inventrack-desplegar \
 
 Si el workflow falla en "Verificar que los archivos de deploy/ en S3 son los de este commit": el commit cambió algo en `deploy/` y falta `terraform -chdir=infra apply`. Aplicar y volver a lanzar el workflow.
 
+Si el workflow falla en el paso de OIDC (asumir el rol `inventrack-github-deploy`): comparar el claim `sub` real del repositorio (`gh api repos/OWNER/REPO/actions/oidc/customization/sub`) con la política de confianza. Este repositorio usa el formato inmutable `repo:JovanySk@<id>/inventrack@<id>:environment:produccion` (variable `github_oidc_sub_prefix` de [`infra/variables.tf`](../../infra/variables.tf)). STS no evalúa `job_workflow_ref` en los tokens de GitHub: una condición sobre ese claim hace que el rol nunca se pueda asumir. Las dos primeras ejecuciones del 9 de diciembre de 2026 fallaron por estas dos causas.
+
+**Rollback automático probado** el 9 de diciembre de 2026: se desplegó con `inventrack-desplegar` una imagen rota a propósito (tag `f5838d6…`, con un `CMD` que termina con `exit 1`). `deploy.sh` registró `ERROR: no paso el chequeo de salud` 13 s después y a las 11:24:34 UTC `Rollback completado` a `f29edec`; `/inventrack/image_tag` no cambió y hubo ~25 s sin servicio. La imagen rota se conserva en ECR como evidencia. Ver el [postmortem](POSTMORTEM-simulacro-2026-12-09.md#simulacro-2-despliegue-de-una-imagen-rota-y-rollback-automático).
+
 ## Vulnerabilidades en la imagen
 
-ECR escanea cada imagen al subirla. Para ver el resultado de la imagen desplegada:
+ECR escanea cada imagen al subirla. Si la imagen tiene un solo manifiesto (por ejemplo, construida con `docker build --provenance=false`), el resultado se consulta por tag:
 
 ```bash
 aws ecr describe-image-scan-findings --repository-name inventrack --image-id imageTag=<sha> \
   --query 'imageScanFindings.findingSeverityCounts'
 ```
 
-Si la etiqueta es un índice multiplataforma, el escaneo está en el digest de la imagen de plataforma (`aws ecr describe-images` lo muestra). Para corregir hallazgos en paquetes de Alpine: actualizar la base del `Dockerfile` o agregar `RUN apk upgrade --no-cache` a la etapa `runtime`, hacer push a `main` y comprobar que el nuevo escaneo baje. Estado al 9 de diciembre de 2026: hay hallazgos en paquetes de la imagen base y la corrección está pendiente; ver [SEGURIDAD.md](../SEGURIDAD.md#límites-conocidos).
+Las imágenes construidas en GitHub Actions (buildx) se suben como índice OCI: el escaneo no está en el tag, sino en el manifiesto de la imagen de plataforma (digest interno). Para encontrarlo:
+
+```bash
+aws ecr batch-get-image --repository-name inventrack --image-ids imageTag=<sha> \
+  --accepted-media-types application/vnd.oci.image.index.v1+json \
+  --query 'images[0].imageManifest' --output text      # el digest de la plataforma linux/amd64
+aws ecr describe-image-scan-findings --repository-name inventrack --image-id imageDigest=<digest> \
+  --query 'imageScanFindings.findingSeverityCounts'
+```
+
+Para corregir hallazgos en paquetes de Alpine: actualizar la base del `Dockerfile` (la etapa `runtime` ya corre `apk upgrade --no-cache`), hacer push a `main` y comprobar que el nuevo escaneo baje. Así se corrigió el 9 de diciembre de 2026: la imagen `be7532f` (Node 20) tenía 64 hallazgos (6 CRITICAL, 36 HIGH, 20 MEDIUM, 2 LOW) en paquetes de Alpine; la imagen `f29edec` (`node:22-alpine` con `apk upgrade`) tiene 0 en el escaneo básico.
 
 ## Cambios de infraestructura
 

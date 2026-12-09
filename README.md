@@ -8,6 +8,7 @@ Sistema web de inventario (Astro 4 SSR + PostgreSQL 16) con roles, alertas de st
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
 ![Astro](https://img.shields.io/badge/Astro-4%20SSR-BC52EE?logo=astro&logoColor=white)
 ![Pruebas](https://img.shields.io/badge/pruebas-127%20pasan-2EA44F)
+[![Desplegar en AWS](https://github.com/JovanySk/inventrack/actions/workflows/deploy.yml/badge.svg?branch=main)](https://github.com/JovanySk/inventrack/actions/workflows/deploy.yml)
 
 <p align="center">
   <a href="https://inventrack.3.130.221.112.sslip.io"><b>Abrir la demo en vivo: https://inventrack.3.130.221.112.sslip.io</b></a><br>
@@ -27,6 +28,7 @@ Sistema web de inventario (Astro 4 SSR + PostgreSQL 16) con roles, alertas de st
 - [Seguridad por capas](#seguridad-por-capas)
 - [Observabilidad](#observabilidad)
 - [Respaldos y recuperación](#respaldos-y-recuperación)
+- [Pruebas de operación realizadas](#pruebas-de-operación-realizadas)
 - [Costos](#costos)
 - [Galería: la app en producción](#galería-la-app-en-producción)
 - [Funcionalidades](#funcionalidades)
@@ -51,7 +53,7 @@ flowchart LR
         subgraph PUB["Subred pública"]
           subgraph EC2["EC2 t3.micro · Amazon Linux 2023"]
             CADDY["Caddy 2.8<br/>HTTPS Let's Encrypt<br/>cabeceras de seguridad"]
-            APP["Contenedor app<br/>Astro SSR / Node 20<br/>solo lectura, sin root"]
+            APP["Contenedor app<br/>Astro SSR / Node 22<br/>solo lectura, sin root"]
             CADDY --> APP
           end
         end
@@ -114,7 +116,9 @@ El detalle completo, las alarmas y el diagrama de red están en [`docs/aws/ARQUI
 
 [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) corre en cada push y pull request a `main`. Si un cambio solo toca `*.md` o `docs/`, no se despliega. Las acciones de terceros están fijadas a un SHA de commit.
 
-> **Estado al 9 de diciembre de 2026: pipeline listo, todavía sin ejecutar.** El proveedor OIDC, el rol `inventrack-github-deploy`, el documento SSM `inventrack-desplegar` y el ambiente `produccion` de GitHub (con regla de ramas) ya existen. La versión que corre hoy en producción (`be7532f`) se construyó en la laptop del operador, se subió a ECR con su usuario IAM y se desplegó a mano con el mismo [`deploy/deploy.sh`](deploy/deploy.sh), por medio del documento `inventrack-desplegar`. Por eso la condición `job_workflow_ref` del rol, la verificación de S3, la prueba de humo y el rollback automático están implementados, pero aún no se han probado en producción. Cuando corra el primer workflow en `main`, aquí se anotará el ID de la ejecución y el evento `AssumeRoleWithWebIdentity` correspondiente en CloudTrail.
+> **Primer despliegue automático: 9 de diciembre de 2026, con éxito.** La ejecución [48289963467](https://github.com/JovanySk/inventrack/actions/runs/48289963467) del commit `f29edec` pasó los tres jobs (**Pruebas y build**, **Validar Terraform** y **Desplegar en AWS**): asumió el rol por OIDC, subió la imagen a ECR, verificó `deploy/` en S3, desplegó por SSM y pasó la prueba de humo. Esa es la versión que corre hoy en producción. El rollback automático también se forzó en producción el mismo día (ver [Pruebas de operación realizadas](#pruebas-de-operación-realizadas)).
+>
+> **Lección del paso OIDC.** Las dos ejecuciones anteriores ([48288737175](https://github.com/JovanySk/inventrack/actions/runs/48288737175) y [48289278112](https://github.com/JovanySk/inventrack/actions/runs/48289278112)) fallaron al asumir el rol, por dos razones: (a) la política de confianza tenía una condición sobre `job_workflow_ref`, que STS no evalúa en los tokens de GitHub (solo `aud` y `sub`), así que se quitó y la restricción a `main` quedó en la regla de ramas del ambiente `produccion`; (b) el repositorio usa el claim `sub` **inmutable** de GitHub (`repo:JovanySk@<id>/inventrack@<id>:environment:produccion`), no el formato `repo:JovanySk/inventrack:...` que muestran casi todos los ejemplos, y la política se ajustó a ese formato con la variable `github_oidc_sub_prefix` de [`infra/variables.tf`](infra/variables.tf). Antes de escribir la política conviene consultar el formato real con `gh api repos/OWNER/REPO/actions/oidc/customization/sub`.
 
 ```mermaid
 sequenceDiagram
@@ -134,7 +138,7 @@ sequenceDiagram
     and Validar Terraform
         GH->>GH: terraform fmt -check · init · validate
     end
-    GH->>STS: token OIDC (ambiente produccion, deploy.yml@main)
+    GH->>STS: token OIDC (sub inmutable del repo, ambiente produccion)
     STS-->>GH: credenciales temporales (1 h máx.)
     GH->>ECR: docker build y push con tag = SHA de 40 caracteres
     ECR-->>ECR: escaneo de vulnerabilidades al subir
@@ -162,7 +166,7 @@ Puntos clave:
 - **Sin llaves de AWS en GitHub.** La política de confianza del rol `inventrack-github-deploy` exige `aud = sts.amazonaws.com` y el `sub` **inmutable** del repositorio, `repo:JovanySk@<id>/inventrack@<id>:environment:produccion` ([`infra/cicd.tf`](infra/cicd.tf)): con los identificadores numéricos, un repo borrado y recreado con el mismo nombre no hereda el acceso. El ambiente `produccion` de GitHub solo acepta despliegues desde `main`.
 - **El servidor solo acepta un comando.** El documento SSM `inventrack-desplegar` ejecuta `deploy.sh` con un parámetro que debe cumplir `^[0-9a-f]{40}$`. No hay forma de inyectar otro comando.
 - **GitHub no puede escribir scripts que corren como root.** Solo Terraform sube los archivos de `deploy/`; el workflow verifica que S3 coincida con el commit.
-- **Rollback automático** (implementado; todavía no se ha forzado uno en producción). Si la versión nueva no queda saludable en 2 minutos, [`deploy/deploy.sh`](deploy/deploy.sh) regresa a la imagen y la configuración anteriores. Las migraciones corren antes de tocar los contenedores: si fallan, la versión actual sigue arriba.
+- **Rollback automático**, probado en producción el 9 de diciembre de 2026 con una imagen rota a propósito: regresó solo a la versión anterior en 45 s ([postmortem](docs/aws/POSTMORTEM-simulacro-2026-12-09.md#simulacro-2-despliegue-de-una-imagen-rota-y-rollback-automático)). Si la versión nueva no queda saludable en 2 minutos, [`deploy/deploy.sh`](deploy/deploy.sh) regresa a la imagen y la configuración anteriores. Las migraciones corren antes de tocar los contenedores: si fallan, la versión actual sigue arriba.
 - **Logs públicos limpios.** El log del workflow solo muestra las últimas 15 líneas de `log()`; la salida completa va a CloudWatch.
 
 ---
@@ -181,24 +185,29 @@ Esto es un resumen. El modelo de amenazas completo, con cada control y su archiv
 | Secretos | SSM SecureString y Secrets Manager; un `.env` con permisos 600 que se genera en cada despliegue; nada en git ni en la imagen. |
 | Cuenta | GuardDuty con avisos a SNS, CloudTrail multirregión con validación de integridad, IAM Access Analyzer, bloqueo de acceso público a S3 en toda la cuenta y cifrado EBS por defecto. |
 
-**Límites conocidos** (detallados en SEGURIDAD.md): la CSP todavía permite `'unsafe-inline'` en scripts, el límite de peticiones vive en la memoria de una sola instancia, no hay WAF, el dominio es `sslip.io` y SES sigue en *sandbox*. El escaneo de ECR reporta hallazgos en paquetes de la imagen base Alpine (no en el código de la app); la actualización de la imagen base está pendiente.
+**Límites conocidos** (detallados en SEGURIDAD.md): la CSP todavía permite `'unsafe-inline'` en scripts, el límite de peticiones vive en la memoria de una sola instancia, no hay WAF, el dominio es `sslip.io` y SES sigue en *sandbox*. El escaneo de ECR informa, pero todavía no detiene el pipeline; la imagen en producción (`f29edec`, `node:22-alpine` con `apk upgrade`) tiene 0 hallazgos en el escaneo básico.
 
 ---
 
 ## Observabilidad
 
-Las imágenes se generaron con consultas de solo lectura a la API de AWS (CloudWatch, EC2, RDS, ECR, GuardDuty, CloudTrail y Budgets). Las horas son del centro de México, 9 de diciembre de 2026.
+Las imágenes se generaron con consultas de solo lectura a la API de AWS (CloudWatch, EC2, RDS, ECR, SSM, GuardDuty, CloudTrail y Budgets) el 9 de diciembre de 2026. Las horas son del centro de México (UTC-6), salvo donde se indica UTC.
 
 | | |
 |---|---|
 | ![Disponibilidad y latencia](docs/screenshots/aws/01-disponibilidad-latencia.png) | ![EC2: CPU, memoria y disco](docs/screenshots/aws/02-ec2-cpu-memoria-disco.png) |
-| **Disponibilidad y latencia**, medidas por la Lambda desde fuera cada 5 minutos. La franja gris es la puesta en marcha: la Lambda empezó a medir antes del primer despliegue (04:31) y recibía `Connection refused`, así que no fue una caída en producción. Desde el primer chequeo después del despliegue, `Disponible` vale 1. La línea azul solo muestra la latencia de respuestas reales: entre 89 y 160 ms (alrededor de 100 ms la mayor parte del tiempo). | **Servidor**: memoria entre 31 % y 39.5 % y disco entre 16.7 % y 19.3 %. El pico de CPU de 38.6 % (04:00–04:05) fue el arranque del servidor (instalación de paquetes con `dnf`); el despliegue de las 04:30 llegó a 28.1 %, y en reposo la CPU está entre 1 % y 2 %. La línea roja es el umbral de alarma de 80 %. |
+| **Disponibilidad y latencia** de 05:00 a 05:45 (11:00 a 11:45 UTC), medidas por la Lambda desde fuera cada 5 minutos. La franja roja es el [simulacro de caída](docs/aws/POSTMORTEM-simulacro-2026-12-09.md) (05:29 a 05:38): `Disponible` bajó a 0 en dos mediciones y volvió a 1 tras el redespliegue. La línea morada marca el simulacro de rollback (05:23), que duró ~25 s y no alcanzó a verse en la medición cada 5 minutos. La línea azul solo muestra la latencia de respuestas reales. | **Servidor**: memoria entre 31 % y 39.5 % y disco entre 16.7 % y 19.3 %. El pico de CPU de 38.6 % (04:00–04:05) fue el arranque del servidor (instalación de paquetes con `dnf`); el despliegue de las 04:30 llegó a 28.1 %, y en reposo la CPU está entre 1 % y 2 %. La línea roja es el umbral de alarma de 80 %. |
 | ![RDS](docs/screenshots/aws/03-rds.png) | ![Alarmas](docs/screenshots/aws/04-alarmas.png) |
 | **Base de datos**: CPU promedio de 10.6 % (el pico de 42.7 % fue al crear la base; después se mantuvo en 5–6 %), hasta 9 conexiones durante el despliegue y unos 19 GiB libres de 20. | **Las 11 alarmas en estado OK**, con su métrica, condición y último cambio. |
 
 <p align="center">
   <img src="docs/screenshots/aws/05-recursos.png" alt="Inventario de recursos de AWS de InvenTrack" width="900"><br>
-  <sub><b>Inventario de recursos</b>: EC2, RDS, S3, ECR (con el estado del escaneo), GuardDuty, CloudTrail, monitoreo y presupuesto. Los buckets se muestran como <code>inventrack-&lt;cuenta&gt;</code>, igual que en el resto de la documentación; el ID de la cuenta no es un secreto y aparece en el backend de <a href="infra/versions.tf"><code>infra/versions.tf</code></a>.</sub>
+  <sub><b>Inventario de recursos</b> (consultado a las 05:46, 11:46 UTC): EC2, RDS, S3, ECR con la versión en producción (<code>f29edec</code>, leída de <code>/inventrack/image_tag</code>) y su escaneo básico con 0 hallazgos, GuardDuty sin hallazgos, CloudTrail, monitoreo y presupuesto. Los buckets se muestran como <code>inventrack-&lt;cuenta&gt;</code>, igual que en el resto de la documentación; el ID de la cuenta no es un secreto y aparece en el backend de <a href="infra/versions.tf"><code>infra/versions.tf</code></a>.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/aws/06-simulacro-alarma.png" alt="Métrica Disponible y umbral de la alarma inventrack-sitio-caido durante el simulacro de caída" width="900"><br>
+  <sub><b>Simulacro de caída, en hora UTC</b>: métrica <code>Disponible</code> contra el umbral de la alarma <code>inventrack-sitio-caido</code> (&lt; 1 en 2 periodos de 5 min). Contenedor detenido a las 11:29:28, alarma y correo a las 11:36:40, redespliegue correcto a las 11:38:07 y regreso a OK con correo de recuperación a las 11:41:40. Detalle en el <a href="docs/aws/POSTMORTEM-simulacro-2026-12-09.md">postmortem</a>.</sub>
 </p>
 
 Qué se mide y cómo llegan los avisos:
@@ -219,9 +228,24 @@ Qué se mide y cómo llegan los avisos:
 | Snapshot final | Si se borrara la instancia RDS (tiene protección contra borrado), queda `inventrack-db-final` | Manual |
 
 - **Un respaldo solo cuenta si se probó restaurarlo.** [`deploy/restore.sh`](deploy/restore.sh) descarga el respaldo más reciente (o el que se indique), lo restaura en una base temporal, cuenta las filas de `productos`, `categorias`, `movimientos_inventario` y `usuarios` y borra la base temporal.
-- **Estado al 9 de diciembre de 2026.** Hay un respaldo en S3 (`inventrack-20261209T103418Z.dump`, 66 KB), lanzado a mano durante la puesta en marcha; el timer diario de las 03:30 todavía no se ha disparado. La prueba de restauración en producción (`sudo /opt/inventrack/restore.sh` por SSM) está **pendiente**: cuando se ejecute, aquí se anotarán la fecha y los conteos de filas.
+- **Restauración probada en producción el 9 de diciembre de 2026 a las 11:08 UTC** (05:08, hora de México) con `restore.sh` por SSM: el respaldo `inventrack-20261209T103418Z.dump` (66 KB, lanzado a mano durante la puesta en marcha) se restauró en una base temporal con **52** productos, **7** categorías, **1010** movimientos de inventario y **3** usuarios, y la base temporal se eliminó al terminar.
 - **Alarma de respaldo.** Cada hora el servidor publica `HorasDesdeUltimoRespaldo`, y si pasan más de 26 horas sin un respaldo exitoso llega un correo. En un servidor nuevo las horas se cuentan desde la marca de instalación `/var/lib/inventrack/instalado`: así la alarma no salta en falso el primer día, pero sí salta si nunca hay un respaldo.
 - **Recuperación de la instancia**: las alarmas de status check recuperan o reinician la instancia EC2 solas, y Docker vuelve a levantar los contenedores con `restart: unless-stopped`.
+
+---
+
+## Pruebas de operación realizadas
+
+Controles ejercitados en producción el 9 de diciembre de 2026 (horas en UTC; México centro = UTC-6). El detalle de los dos simulacros de falla está en el [postmortem](docs/aws/POSTMORTEM-simulacro-2026-12-09.md).
+
+| Prueba | Fecha y hora (UTC) | Resultado |
+|---|---|---|
+| Despliegue automático desde GitHub (OIDC → ECR → SSM → prueba de humo) | 9 dic 2026 | Correcto: ejecución [48289963467](https://github.com/JovanySk/inventrack/actions/runs/48289963467), commit `f29edec`, los tres jobs en verde. Las dos ejecuciones previas fallaron en OIDC y se corrigió la política de confianza (ver [Despliegue continuo](#despliegue-continuo)). |
+| Rollback automático forzado con una imagen rota | 9 dic 2026, 11:23:49 | Correcto: `deploy.sh` detectó la falla a los 13 s y regresó a `f29edec` (imagen y configuración) a las 11:24:34; ~25 s sin servicio y `/inventrack/image_tag` sin cambios. [Postmortem](docs/aws/POSTMORTEM-simulacro-2026-12-09.md#simulacro-2-despliegue-de-una-imagen-rota-y-rollback-automático) |
+| Caída simulada del sitio, con alarma y correo | 9 dic 2026, 11:29:28 | Correcto: alarma `inventrack-sitio-caido` en ALARM a las 11:36:40 (~7 min 12 s), correo entregado por SNS, servicio restablecido con el RUNBOOK a las 11:38:07 y correo de recuperación a las 11:41:40. ~8 min 40 s sin servicio. [Postmortem](docs/aws/POSTMORTEM-simulacro-2026-12-09.md#simulacro-1-sitio-caído) |
+| Restauración de respaldo | 9 dic 2026, 11:08 | Correcto: `inventrack-20261209T103418Z.dump` restaurado en una base temporal (52 productos, 7 categorías, 1010 movimientos, 3 usuarios); base temporal eliminada. |
+| Escaneo de la imagen en ECR | 9 dic 2026, 11:22 | Correcto: la imagen `f29edec` (`node:22-alpine` con `apk upgrade`) tiene 0 hallazgos en el escaneo básico; la anterior (`be7532f`, Node 20) tenía 64 (6 CRITICAL, 36 HIGH, 20 MEDIUM, 2 LOW). |
+| Rechazo de las contraseñas de desarrollo | 9 dic 2026 | Correcto: `admin@inventrack.com` con la contraseña de desarrollo es rechazado en producción (redirección a `/login?e=credentials`). |
 
 ---
 
@@ -379,7 +403,7 @@ set -a && . ./.env && set +a
 npm run dev        # http://localhost:3000
 ```
 
-Cuentas de desarrollo local: `admin@inventrack.com` / `admin123`, `empleado@inventrack.com` / `empleado123` y `demo@inventrack.com` / `demo123`. **`admin123` y `empleado123` solo existen en local**: en producción, [`deploy/db-init.sh`](deploy/db-init.sh) las reemplaza en cada despliegue por contraseñas aleatorias guardadas en SSM. El botón de acceso rápido de Administrador solo aparece con `npm run dev` (o con `SHOW_ADMIN_DEMO=true`).
+Cuentas de desarrollo local: `admin@inventrack.com` / `admin123`, `empleado@inventrack.com` / `empleado123` y `demo@inventrack.com` / `demo123`. **`admin123` y `empleado123` solo existen en local**: en producción, [`deploy/db-init.sh`](deploy/db-init.sh) las reemplaza en cada despliegue por contraseñas aleatorias guardadas en SSM (verificado el 9 de diciembre de 2026: `admin@inventrack.com` con `admin123` es rechazado en producción). El botón de acceso rápido de Administrador solo aparece con `npm run dev` (o con `SHOW_ADMIN_DEMO=true`).
 
 **Correo en modo registro.** Sin `RESEND_API_KEY` (o con `EMAIL_MODE=log`) no se envía nada: las alertas se escriben en la consola. La página **Alertas** muestra la vista previa exacta del correo.
 
@@ -463,7 +487,7 @@ inventrack/
 │   └── migrations/                ← Cambios de esquema idempotentes
 ├── docs/
 │   ├── SEGURIDAD.md · COSTOS.md · CREDITS.md
-│   ├── aws/                       ← ARQUITECTURA, RUNBOOK, PRODUCCION_APP
+│   ├── aws/                       ← ARQUITECTURA, RUNBOOK, PRODUCCION_APP, POSTMORTEM
 │   └── screenshots/
 │       ├── produccion/            ← La app en producción (9 dic 2026)
 │       ├── aws/                   ← Métricas, alarmas y recursos de AWS
@@ -484,6 +508,7 @@ inventrack/
 |---|---|
 | [`docs/aws/ARQUITECTURA.md`](docs/aws/ARQUITECTURA.md) | Diagrama, componentes, alarmas y cómo reproducir la infraestructura |
 | [`docs/aws/RUNBOOK.md`](docs/aws/RUNBOOK.md) | Procedimiento para cada alarma, hallazgos de GuardDuty, rollback y restauración |
+| [`docs/aws/POSTMORTEM-simulacro-2026-12-09.md`](docs/aws/POSTMORTEM-simulacro-2026-12-09.md) | Postmortem sin culpables de los simulacros de caída y de rollback en producción |
 | [`docs/aws/PRODUCCION_APP.md`](docs/aws/PRODUCCION_APP.md) | Imagen Docker, variables de entorno y cuentas en producción |
 | [`docs/SEGURIDAD.md`](docs/SEGURIDAD.md) | Modelo de amenazas, controles por archivo, límites conocidos y cómo reportar una vulnerabilidad |
 | [`docs/COSTOS.md`](docs/COSTOS.md) | Estimado mensual por servicio, presupuesto y alternativa mínima |
@@ -504,7 +529,7 @@ La arquitectura actual prioriza un costo bajo y predecible sin renunciar a lo in
 | Docker Compose en EC2 | **ECS en Fargate** (o ECS en EC2) | Quita la administración del servidor, pero Fargate más ALB cuesta varias veces lo actual. Compose más SSM mantiene el despliegue simple y auditable. |
 | `JWT_SECRET` y contraseña de la app fijas en SSM | **Rotación automática** en Secrets Manager (la contraseña maestra de RDS ya la administra AWS) | Cada secreto en Secrets Manager cuesta 0.40 USD al mes, y la rotación requiere una Lambda y reinicios coordinados. |
 | Dominio `sslip.io` gratuito | **Dominio propio en Route 53** (zona alojada y registro) | Unos 0.50 USD al mes por la zona más el dominio (de 10 a 15 USD al año). Con dominio propio también se podría firmar el correo de SES con DKIM y quitar `sslip.io` de los límites conocidos. |
-| Escaneo de ECR informativo | Detener el despliegue si hay hallazgos críticos y actualizar los paquetes de la imagen base en cada build | Pendiente: hoy el escaneo informa, pero no detiene el pipeline. |
+| Escaneo de ECR informativo | Detener el despliegue si hay hallazgos críticos | Hoy el escaneo informa, pero no detiene el pipeline. La imagen actual ya actualiza los paquetes de Alpine en cada build (`apk upgrade`) y tiene 0 hallazgos. |
 
 ---
 

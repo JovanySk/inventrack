@@ -15,7 +15,7 @@
 | Secrets Manager | 1 secreto (contraseña maestra de RDS) | 0.40 USD/secreto-mes + 0.05 USD por 10,000 llamadas | 0.40 |
 | SSM Parameter Store, Session Manager, Run Command | Parámetros estándar y SecureString, sesiones y comandos | Sin costo (nivel estándar) | 0.00 |
 | S3 | Respaldos diarios (30 días), archivos de deploy, logs de CloudTrail y estado de Terraform | 0.023 USD/GB-mes + peticiones | < 0.10 |
-| ECR | Hasta 10 entradas del repositorio (la imagen desplegada pesa 110 MiB; las capas se comparten entre versiones) | 0.10 USD/GB-mes | ≤ 0.11 |
+| ECR | Hasta 10 entradas del repositorio (la imagen desplegada, `f29edec`, pesa 122 MiB; las capas se comparten entre versiones) | 0.10 USD/GB-mes | ≤ 0.11 |
 | CloudWatch alarmas | 11 alarmas estándar | 10 gratis; 0.10 USD por cada alarma adicional | 0.10 |
 | CloudWatch métricas propias | Espacio `InvenTrack` (5) y agente (memoria, disco y swap con sus dimensiones) | 10 métricas gratis; 0.30 USD por métrica adicional | 0.00–0.90 |
 | CloudWatch logs y tablero | App, Caddy, sistema, despliegues, RDS y Lambda; 1 tablero | 5 GB de ingesta gratis, después 0.50 USD/GB; 3 tableros gratis | < 0.20 |
@@ -32,7 +32,7 @@ Notas:
 
 - La parte fija (EC2, EBS, RDS, IPv4 y Secrets Manager) suma unos **27.22 USD**; el resto depende del uso y a este volumen son centavos.
 - **GuardDuty** no tiene un precio fijo: cobra por los eventos de CloudTrail, los registros de flujo y DNS y los inicios de sesión de RDS que analiza. El rango de 1–3 USD es una estimación para una cuenta con este tráfico. El costo real se ve en la consola de GuardDuty (**Usage**), que proyecta el costo mensual durante la prueba; conviene revisarlo antes de que terminen los 30 días.
-- **Retención de ECR.** La regla de ciclo de vida conserva las 10 entradas más recientes, con o sin tag. Una imagen construida con `docker build` clásico (como en CI) es una entrada; la versión actual se subió desde Docker Desktop como índice OCI con atestación y ocupa tres (índice, imagen y atestación). Con imágenes así se conservan unas 3 versiones, y las entradas sin tag de una versión vieja podrían expirar antes que su índice. Para builds manuales conviene usar `docker build --provenance=false`.
+- **Retención de ECR.** La regla de ciclo de vida conserva las 10 entradas más recientes, con o sin tag. Una imagen subida como índice OCI con atestación ocupa tres entradas (índice, imagen y atestación); así suben hoy las imágenes construidas en GitHub Actions, como la versión actual `f29edec`. Una imagen con un solo manifiesto ocupa una, como la imagen rota del simulacro de rollback, que se conserva en ECR como evidencia. Al 9 de diciembre de 2026 el repositorio tiene 7 entradas (`be7532f`, `f29edec` y la imagen del simulacro). Con imágenes de tres entradas se conservan unas 3 versiones, y las entradas sin tag de una versión vieja podrían expirar antes que su índice. Para que cada versión ocupe una sola entrada, el build tendría que usar `docker build --provenance=false`.
 - **Créditos de CPU de RDS.** Las instancias `t4g` de RDS siempre están en modo unlimited: si la CPU agota sus créditos, AWS cobra los excedentes. La alarma `inventrack-rds-creditos-cpu-cobrados` avisa en cuanto se cobra el primero ([`infra/monitoring.tf`](../infra/monitoring.tf)).
 - Se evitaron a propósito los componentes caros: no hay NAT Gateway (unos 33 USD al mes, más el tráfico), ni ALB (unos 16 USD al mes, más LCU), ni monitoreo detallado de EC2, ni Multi-AZ, ni autoescalado de disco.
 
