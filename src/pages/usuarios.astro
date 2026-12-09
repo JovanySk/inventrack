@@ -3,6 +3,13 @@ import Layout from '../layouts/Layout.astro';
 import { db } from '@/db';
 import { users } from '@/db/schema';
 import { asc } from 'drizzle-orm';
+import { canAccessPage } from '@/lib/permissions';
+
+// Defensa en profundidad: el middleware ya redirige, pero la página no lista usuarios
+// si la sesión no tiene user:read ni user:manage, llegue por la ruta que llegue.
+if (!canAccessPage('/usuarios', Astro.locals.permissions || [])) {
+  return Astro.redirect('/');
+}
 
 const allUsers = await db.select({
   id: users.id,

@@ -74,7 +74,7 @@ set -a && . ./.env && set +a
 npm run dev        # http://localhost:3000
 ```
 
-Cuentas: `admin@inventrack.com` / `admin123` (acceso completo) y `demo@inventrack.com` / `demo123` (solo lectura). En el login hay botones de acceso rápido.
+Cuentas de desarrollo local: `admin@inventrack.com` / `admin123` (acceso completo), `empleado@inventrack.com` / `empleado123` (sin borrar ni gestionar usuarios) y `demo@inventrack.com` / `demo123` (solo lectura). **`admin123` y `empleado123` son solo para desarrollo local**: en producción esas cuentas usan contraseñas aleatorias y la única cuenta pública es la demo de solo lectura. En el login, el botón de acceso rápido de Administrador aparece únicamente con `npm run dev` (o si el servidor define `SHOW_ADMIN_DEMO=true`); el de Consulta (demo, solo lectura) aparece siempre.
 
 **Correo en modo registro.** Si `RESEND_API_KEY` no está definida (o si `EMAIL_MODE=log`), no se envía ningún correo: las alertas de stock bajo se escriben en la consola del servidor (destinatario, asunto y texto). La página **Alertas** muestra la vista previa exacta del correo y un botón para generar la alerta. Para enviar correos reales define `RESEND_API_KEY` y `SENDER_EMAIL` con un dominio verificado en Resend.
 

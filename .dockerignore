@@ -1,5 +1,38 @@
+# Dependencias y salidas de build (se generan dentro de la imagen)
 node_modules
-.astro
-.git
-*.log
 dist
+.astro
+coverage
+
+# Control de versiones y CI
+.git
+.gitignore
+.github
+
+# Secretos y configuracion local: nunca deben entrar a la imagen
+.env
+.env.*
+
+# Logs
+logs
+*.log
+astro_check.log
+
+# Documentacion, infraestructura y despliegue (no se usan en el build)
+docs
+infra
+deploy
+docker-compose*.yml
+Dockerfile
+.dockerignore
+
+# Originales pesados de imagenes (las versiones WebP viven en public/img)
+assets/img-src
+# Script de optimizacion de imagenes: solo se usa en desarrollo
+scripts
+
+# Editores y sistema
+.vscode
+.idea
+.DS_Store
+Thumbs.db

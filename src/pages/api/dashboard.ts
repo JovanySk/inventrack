@@ -1,10 +1,11 @@
 import type { APIRoute } from 'astro';
+import { serverError } from '@/lib/http';
 import { db } from '@/db';
 import { products, categories, stockMovements } from '@/db/schema';
 import { eq, sql, count, desc, and } from 'drizzle-orm';
-import { getUsdMxnRate } from '@/lib/exchangeRate';
+import { getExchangeRateStatus } from '@/lib/exchangeRate';
 
-export const GET: APIRoute = async () => {
+export const GET: APIRoute = async (context) => {
   try {
     const active = eq(products.isActive, true);
 
@@ -85,7 +86,8 @@ export const GET: APIRoute = async () => {
     );
 
     // ── Tipo de cambio USD/MXN ──────────────────────────────────────
-    const exchangeRate = await getUsdMxnRate();
+    // stale=true: es la última tasa válida (máx. 48 h) porque el servicio no respondió
+    const { rate: exchangeRate, stale: exchangeRateStale, fetchedAt } = await getExchangeRateStatus();
 
     return new Response(
       JSON.stringify({
@@ -97,6 +99,8 @@ export const GET: APIRoute = async () => {
           totalValue:    Number(totals.totalValue),
           totalValueUsd: exchangeRate ? (Number(totals.totalValue) / exchangeRate).toFixed(2) : null,
           exchangeRate,
+          exchangeRateStale,
+          exchangeRateFetchedAt: fetchedAt ? new Date(fetchedAt).toISOString() : null,
         },
         byCategory: byCategory.map(c => ({
           ...c,
@@ -110,7 +114,7 @@ export const GET: APIRoute = async () => {
       }),
       { headers: { 'Content-Type': 'application/json' } }
     );
-  } catch (err: any) {
-    return new Response(JSON.stringify({ error: err.message }), { status: 500 });
+  } catch (err) {
+    return serverError(err, context, 'Error generando el dashboard');
   }
 };

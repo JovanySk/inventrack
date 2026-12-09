@@ -1,11 +1,14 @@
 import type { APIRoute } from 'astro';
+import { serverError } from '@/lib/http';
 import { db } from '@/db';
 import { products } from '@/db/schema';
 import { sql, and, eq } from 'drizzle-orm';
-import { sendLowStockAlert, getEmailMode, getAlertRecipient } from '@/lib/email';
+import { sendLowStockAlert, getEmailMode } from '@/lib/email';
 
-// POST /api/alerts/check → revisa stock bajo y envía email
-export const POST: APIRoute = async () => {
+// POST /api/alerts → revisa stock bajo y envía email.
+// Requiere product:update (admin y empleado; nunca demo): ver src/lib/permissions.ts.
+// La respuesta no incluye el correo destinatario.
+export const POST: APIRoute = async (context) => {
   try {
     const lowStock = await db
       .select()
@@ -36,17 +39,16 @@ export const POST: APIRoute = async () => {
         sent,
         count:   lowStock.length,
         mode:    getEmailMode(),
-        recipient: getAlertRecipient(),
         message: !sent
           ? 'No se pudo enviar la alerta. Revisa la configuración de correo.'
           : getEmailMode() === 'log'
             ? `Modo registro: alerta de ${lowStock.length} productos escrita en la consola del servidor. No se envió ningún correo.`
-            : `Alerta enviada a ${getAlertRecipient()}: ${lowStock.length} productos con stock bajo`,
+            : `Alerta enviada: ${lowStock.length} productos con stock bajo`,
         products: lowStock.map(p => ({ id: p.id, name: p.name, stock: p.stock, minStock: p.minStock })),
       }),
       { headers: { 'Content-Type': 'application/json' } }
     );
-  } catch (err: any) {
-    return new Response(JSON.stringify({ error: err.message }), { status: 500 });
+  } catch (err) {
+    return serverError(err, context, 'Error revisando el stock bajo');
   }
 };

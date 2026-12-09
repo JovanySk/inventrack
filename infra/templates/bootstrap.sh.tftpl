@@ -1,0 +1,142 @@
+#!/bin/bash
+# Arranque del servidor InvenTrack (Amazon Linux 2023). Se ejecuta una sola vez al crear la instancia.
+set -euxo pipefail
+exec > >(tee /var/log/inventrack-bootstrap.log) 2>&1
+
+REGION="${region}"
+BUCKET="${bucket}"
+APP_DIR=/opt/inventrack
+
+# 0. Esperar salida a internet: la IP elastica se asocia segundos despues de encender la instancia
+RED_OK=0
+for i in $(seq 1 60); do
+  # Codigo 22 = respuesta HTTP de error: tambien prueba que hay red.
+  RC=0; curl -fsS --max-time 5 "https://s3.$REGION.amazonaws.com" -o /dev/null 2>/dev/null || RC=$?
+  if [ "$RC" = "0" ] || [ "$RC" = "22" ]; then RED_OK=1; break; fi
+  echo "Esperando red ($i/60)..."; sleep 10
+done
+if [ "$RED_OK" != "1" ]; then
+  echo "ERROR: sin salida a internet despues de 10 minutos; se aborta el arranque." >&2
+  exit 1
+fi
+dnf -y makecache
+
+# 1. Paquetes: Docker, agente de CloudWatch, cliente de PostgreSQL y actualizaciones de seguridad automaticas
+dnf -y install docker amazon-cloudwatch-agent postgresql16 jq dnf-automatic
+systemctl enable --now docker
+
+# Plugin docker compose (version fija). Se descarga aqui y se verifica su sha256 antes de instalarlo;
+# host-hardening.sh vuelve a verificar el binario instalado en cada ejecucion.
+# El hash es el publicado en la release oficial (docker-compose-linux-x86_64.sha256).
+COMPOSE_VERSION=v2.29.7
+COMPOSE_SHA256=383ce6698cd5d5bbf958d2c8489ed75094e34a77d340404d9f32c4ae9e12baf0
+mkdir -p /usr/libexec/docker/cli-plugins
+curl -fsSL "https://github.com/docker/compose/releases/download/$COMPOSE_VERSION/docker-compose-linux-x86_64" \
+  -o /tmp/docker-compose
+echo "$COMPOSE_SHA256  /tmp/docker-compose" | sha256sum -c -
+install -m 0755 /tmp/docker-compose /usr/libexec/docker/cli-plugins/docker-compose
+rm -f /tmp/docker-compose
+
+# Parches de seguridad diarios
+sed -i 's/^upgrade_type.*/upgrade_type = security/; s/^apply_updates.*/apply_updates = yes/' /etc/dnf/automatic.conf
+systemctl enable --now dnf-automatic.timer
+
+# 2. Memoria de intercambio de 1 GB (la instancia tiene 1 GB de RAM)
+if [ ! -f /swapfile ]; then
+  dd if=/dev/zero of=/swapfile bs=1M count=1024
+  chmod 600 /swapfile
+  mkswap /swapfile
+  swapon /swapfile
+  echo '/swapfile none swap sw 0 0' >> /etc/fstab
+fi
+
+# 3. Archivos de despliegue desde S3
+mkdir -p "$APP_DIR" /var/lib/inventrack
+# Reintentos: el permiso IAM del perfil de instancia puede tardar en propagarse.
+SYNC_OK=0
+for i in $(seq 1 30); do
+  if aws s3 sync "s3://$BUCKET/deploy/" "$APP_DIR/" --region "$REGION"; then SYNC_OK=1; break; fi
+  echo "Fallo la descarga desde S3 ($i/30); reintento en 20 s..."; sleep 20
+done
+if [ "$SYNC_OK" != "1" ]; then
+  echo "ERROR: no se pudieron descargar los archivos de despliegue desde S3." >&2
+  exit 1
+fi
+chmod 750 "$APP_DIR"/*.sh
+
+# Endurecimiento del servidor: releasever=latest, guardia de IMDS (ningun contenedor llega a IMDS)
+# y verificacion sha256 del plugin docker compose.
+"$APP_DIR/host-hardening.sh"
+
+# Certificados de RDS para verificar la conexion SSL a la base de datos
+curl -fsSL "https://truststore.pki.rds.amazonaws.com/$REGION/$REGION-bundle.pem" -o "$APP_DIR/rds-ca.pem"
+chmod 644 "$APP_DIR/rds-ca.pem"
+
+# 4. Agente de CloudWatch: memoria, disco y logs del sistema
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s \
+  -c "file:$APP_DIR/cwagent.json"
+
+# 5. Tareas programadas (systemd)
+cat > /etc/systemd/system/inventrack-backup.service <<'UNIT'
+[Unit]
+Description=Respaldo diario de la base de InvenTrack a S3
+After=docker.service network-online.target
+[Service]
+Type=oneshot
+ExecStart=/opt/inventrack/backup.sh
+UNIT
+
+cat > /etc/systemd/system/inventrack-backup.timer <<'UNIT'
+[Unit]
+Description=Respaldo diario 03:30 hora de Mexico
+[Timer]
+OnCalendar=*-*-* 09:30:00 UTC
+Persistent=true
+RandomizedDelaySec=300
+[Install]
+WantedBy=timers.target
+UNIT
+
+cat > /etc/systemd/system/inventrack-backup-metric.service <<'UNIT'
+[Unit]
+Description=Publica en CloudWatch las horas desde el ultimo respaldo
+[Service]
+Type=oneshot
+ExecStart=/opt/inventrack/backup.sh --solo-metrica
+UNIT
+
+cat > /etc/systemd/system/inventrack-backup-metric.timer <<'UNIT'
+[Unit]
+Description=Metrica de respaldo cada hora
+[Timer]
+OnCalendar=hourly
+Persistent=true
+[Install]
+WantedBy=timers.target
+UNIT
+
+cat > /etc/systemd/system/inventrack-limpieza.service <<'UNIT'
+[Unit]
+Description=Borra imagenes Docker sin uso para que no se llene el disco
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/docker image prune -af --filter until=168h
+UNIT
+
+cat > /etc/systemd/system/inventrack-limpieza.timer <<'UNIT'
+[Unit]
+Description=Limpieza semanal de imagenes
+[Timer]
+OnCalendar=Sun 10:00 UTC
+Persistent=true
+[Install]
+WantedBy=timers.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable --now inventrack-backup.timer inventrack-backup-metric.timer inventrack-limpieza.timer
+
+# Marca de arranque completo (si falta, el bootstrap no termino bien).
+date -u +%FT%TZ > /var/lib/inventrack/instalado
+
+echo "Arranque terminado. Dominio: ${domain}. Esperando el primer despliegue (deploy.sh)."

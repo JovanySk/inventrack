@@ -15,8 +15,18 @@ import { users, rolePermissions, products, categories, stockMovements } from '@/
 import { eq, count, sql } from 'drizzle-orm';
 import { SignJWT } from 'jose';
 import { logger } from '@/lib/logger';
+// Instancia compartida por proceso: el frontmatter se ejecuta en cada petición,
+// así que el freno y el hash ficticio viven en el módulo, no aquí.
+import { loginThrottle, DUMMY_HASH } from '@/lib/loginThrottle';
 
-const JWT_SECRET = new TextEncoder().encode(process.env.JWT_SECRET || 'super_secret_dev_key_only');
+// Sin clave por defecto en producción: si JWT_SECRET falta o es débil, getJwtSecretKey() lanza
+import { getJwtSecretKey } from '@/lib/jwtSecret';
+
+// El botón de acceso de un clic como Administrador expone admin123, que solo existe en desarrollo.
+// En producción las cuentas admin y empleado tienen contraseñas aleatorias, así que solo se muestra
+// en `npm run dev` o si el servidor define SHOW_ADMIN_DEMO=true (se lee en tiempo de ejecución,
+// no en la compilación). El botón de Consulta (demo, solo lectura) se muestra siempre.
+const showAdminDemo = import.meta.env.DEV || process.env.SHOW_ADMIN_DEMO === 'true';
 
 if (Astro.request.method === 'POST') {
   const form = await Astro.request.formData();
@@ -26,38 +36,33 @@ if (Astro.request.method === 'POST') {
   if (!email || !password)              return Astro.redirect('/login?e=required');
   if (!EMAIL_REGEX.test(email))         return Astro.redirect('/login?e=invalid-email');
 
+  // Freno por IP y por IP+correo (no por cuenta): quien falla solo se bloquea a sí mismo
+  const ip = Astro.locals.clientIp || 'desconocida';
+  const gate = loginThrottle.check(ip, email);
+  if (gate !== 'ok') return Astro.redirect(`/login?e=${gate}`);
+
   const [user] = await db.select().from(users).where(eq(users.email, email));
 
-if (!user)                            return Astro.redirect('/login?e=not-found');
-
-// ─── NUEVO: Verificar si el email está confirmado ───
-if (user.emailConfirmed === false)    return Astro.redirect('/login?e=not-confirmed');
-
-// Verificar si la cuenta está activa
-if (!user.isActive)                   return Astro.redirect('/login?e=inactive');
-
-  // Verificar si la cuenta está bloqueada
-  if (user.lockedUntil && new Date(user.lockedUntil) > new Date()) {
-    return Astro.redirect('/login?e=locked');
+  // Se compara siempre con bcrypt (con un hash ficticio si el correo no existe) para que
+  // el tiempo de respuesta tampoco revele qué correos están registrados.
+  const valid = await bcrypt.compare(password, user?.passwordHash || DUMMY_HASH);
+  if (!user || !valid) {
+    loginThrottle.fail(ip, email);
+    logger.warn(`Login fallido desde la IP ${ip}`);
+    // Misma respuesta para correo inexistente y contraseña incorrecta (evita enumerar cuentas)
+    return Astro.redirect('/login?e=credentials');
   }
 
-  const valid = await bcrypt.compare(password, user.passwordHash);
-  if (!valid) {
-    // Manejar intentos fallidos
-    const attempts = (user.failedAttempts || 0) + 1;
-    const lockTime = attempts >= 5 ? new Date(Date.now() + 15 * 60 * 1000) : null;
-    
-    await db.update(users).set({ failedAttempts: attempts, lockedUntil: lockTime }).where(eq(users.id, user.id));
-    
-    if (attempts >= 5) {
-      logger.warn(`Cuenta bloqueada por fuerza bruta: ${email}`);
-      return Astro.redirect('/login?e=locked');
-    }
-    return Astro.redirect('/login?e=wrong-pass');
-  }
+  // Estos avisos solo se muestran con la contraseña correcta, para no revelar si la cuenta existe
+  if (user.emailConfirmed === false)    return Astro.redirect('/login?e=not-confirmed');
+  if (!user.isActive)                   return Astro.redirect('/login?e=inactive');
 
-  // Resetear intentos
-  await db.update(users).set({ failedAttempts: 0, lockedUntil: null }).where(eq(users.id, user.id));
+  loginThrottle.succeed(ip, email);
+
+  // Limpia el contador por cuenta heredado del esquema anterior (ya no bloquea)
+  if (user.failedAttempts || user.lockedUntil) {
+    await db.update(users).set({ failedAttempts: 0, lockedUntil: null }).where(eq(users.id, user.id));
+  }
 
   // Obtener permisos del rol
   const rolePerms = await db.select({ permission: rolePermissions.permissionId })
@@ -76,7 +81,7 @@ if (!user.isActive)                   return Astro.redirect('/login?e=inactive')
     .setProtectedHeader({ alg: 'HS256' })
     .setIssuedAt()
     .setExpirationTime('8h')
-    .sign(JWT_SECRET);
+    .sign(getJwtSecretKey());
 
   const isProd = import.meta.env?.PROD || process.env.NODE_ENV === 'production';
 
@@ -98,9 +103,9 @@ if (!user.isActive)                   return Astro.redirect('/login?e=inactive')
 const ERR_MESSAGES: Record<string, string> = {
   'required':      'Todos los campos son obligatorios.',
   'invalid-email': 'Ingresa un correo electrónico válido.',
-  'not-found':     'Este correo no está registrado en el sistema.',
-  'wrong-pass':    'Contraseña incorrecta. Verifica e intenta de nuevo.',
-  'locked':        'Cuenta bloqueada temporalmente. Intenta en 15 minutos.',
+  'credentials':   'Correo o contraseña incorrectos. Verifica e intenta de nuevo.',
+  'locked':        'Demasiados intentos fallidos con este correo. Intenta en 15 minutos.',
+  'too-many':      'Demasiados intentos fallidos desde tu conexión. Intenta en 15 minutos.',
   'not-confirmed': 'Tu correo no ha sido confirmado. Revisa tu bandeja de entrada.',
   'inactive':      'Tu cuenta está desactivada. Contacta al administrador.',
 };
@@ -179,6 +184,7 @@ try {
     .divider { display: flex; align-items: center; gap: 12px; margin: 26px 0 18px; font: 700 12px/1 var(--font-sans); letter-spacing: .14em; color: var(--steel); text-transform: uppercase; }
     .divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: var(--border-strong); }
     .demo-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .demo-grid.single { grid-template-columns: 1fr; }
     .demo-btn {
       display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 14px 16px; text-align: left;
       background: #fff; border: 2px solid var(--ink); cursor: pointer; color: var(--ink);
@@ -267,9 +273,11 @@ try {
         </form>
 
         <div class="divider">O prueba la demo</div>
-        <div class="demo-grid">
-          <button type="button" class="demo-btn" data-email="admin@inventrack.com" data-pass="admin123"><b>Administrador</b><span>acceso completo</span></button>
-          <button type="button" class="demo-btn" data-email="demo@inventrack.com" data-pass="demo123"><b>Consulta</b><span>solo lectura</span></button>
+        <div class:list={['demo-grid', { single: !showAdminDemo }]}>
+          {showAdminDemo && (
+            <button type="button" class="demo-btn" data-email="admin@inventrack.com" data-pass="admin123"><b>Administrador</b><span>acceso completo</span></button>
+          )}
+          <button type="button" class="demo-btn" data-email="demo@inventrack.com" data-pass="demo123"><b>Consulta</b><span>solo lectura: puedes ver todo, pero no crear, editar ni borrar</span></button>
         </div>
 
         <p class="signup">¿No tienes cuenta? <button type="button" class="text-btn" id="openRegister">Solicita acceso con tu correo de la empresa</button></p>
@@ -417,7 +425,7 @@ try {
         var res = await fetch('/api/auth/register', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: name, email: email, password: pass }) });
         var data = await res.json();
         if (res.ok && data.success) {
-          msgEl.textContent = 'Cuenta creada. Revisa tu correo para confirmarla; el enlace expira en 24 horas.';
+          msgEl.textContent = (data.message || 'Revisa tu correo para confirmar la cuenta.') + ' El enlace expira en 24 horas.';
           msgEl.className = 'modal-msg show success';
           ['regName', 'regEmail', 'regPass', 'regPassConfirm'].forEach(function(id) { document.getElementById(id).value = ''; });
           document.getElementById('passStrengthBar').style.width = '0';

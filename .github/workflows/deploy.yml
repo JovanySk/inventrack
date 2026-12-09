@@ -1,0 +1,158 @@
+name: CI/CD
+
+# Cada push a main: pruebas -> imagen Docker a ECR -> despliegue en EC2 por SSM -> prueba de humo.
+# AWS se autentica con OIDC: GitHub recibe credenciales temporales; no hay llaves guardadas en el repo.
+# Todas las acciones van fijadas a un SHA de commit (una etiqueta movida no cambia el codigo que corre
+# con el token OIDC); se actualizan a mano revisando el cambio, con el tag en el comentario.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pruebas:
+    name: Pruebas y build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  infraestructura:
+    name: Validar Terraform
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+      - run: terraform -chdir=infra fmt -check -recursive
+      - run: terraform -chdir=infra init -backend=false -input=false
+      - run: terraform -chdir=infra validate
+
+  desplegar:
+    name: Desplegar en AWS
+    needs: [pruebas, infraestructura]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # Un solo despliegue a la vez; uno en curso nunca se cancela (las pruebas de PR no se bloquean).
+    concurrency:
+      group: produccion
+      cancel-in-progress: false
+    environment:
+      name: produccion
+      url: ${{ vars.APP_URL }}
+    permissions:
+      contents: read
+      id-token: write # necesario para OIDC
+    env:
+      AWS_REGION: us-east-2
+      TAG: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Credenciales temporales de AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login en ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+
+      - name: Construir y subir imagen
+        run: |
+          IMAGE="${{ vars.ECR_REPOSITORY }}:${TAG}"
+          if aws ecr describe-images --repository-name inventrack --image-ids imageTag="$TAG" >/dev/null 2>&1; then
+            echo "La imagen $TAG ya existe en ECR (etiquetas inmutables); se reutiliza."
+          else
+            docker build --build-arg APP_VERSION="$TAG" -t "$IMAGE" .
+            docker push "$IMAGE"
+          fi
+
+      - name: Verificar que los archivos de deploy/ en S3 son los de este commit
+        run: |
+          # deploy/ (compose.yml, Caddyfile, scripts) solo lo sube Terraform: el rol de GitHub no puede
+          # escribir scripts que corren como root en el servidor. Si este commit cambia deploy/ y no se
+          # ha corrido `terraform apply`, el servidor desplegaria la imagen nueva con archivos viejos:
+          # se detiene aqui. (S3 con SSE-S3 y subida simple: el ETag es el MD5 del archivo.)
+          BUCKET="inventrack-$(aws sts get-caller-identity --query Account --output text)"
+          DIFERENTES=0
+          for F in deploy/*; do
+            [ -f "$F" ] || continue
+            LOCAL=$(md5sum "$F" | awk '{print $1}')
+            if ! REMOTO=$(aws s3api head-object --bucket "$BUCKET" --key "$F" --query ETag --output text 2>/dev/null); then
+              echo "::error::No se pudo leer s3://$BUCKET/$F (falta el archivo o el permiso; correr terraform apply)"
+              DIFERENTES=1
+              continue
+            fi
+            if [ "${REMOTO//\"/}" != "$LOCAL" ]; then
+              echo "::error::$F en S3 no coincide con este commit"
+              DIFERENTES=1
+            fi
+          done
+          if [ "$DIFERENTES" != "0" ]; then
+            echo "Los archivos de deploy/ cambiaron: correr 'terraform -chdir=infra apply' y volver a lanzar este workflow."
+            exit 1
+          fi
+          echo "deploy/ en S3 coincide con el commit ${TAG:0:7}"
+
+      - name: Desplegar con SSM (con rollback automatico)
+        run: |
+          # Documento propio inventrack-desplegar: solo ejecuta /opt/inventrack/deploy.sh <sha40>.
+          # La salida completa va a CloudWatch Logs (/inventrack/despliegues), no al log publico.
+          CMD_ID=$(aws ssm send-command \
+            --instance-ids "${{ vars.INSTANCE_ID }}" \
+            --document-name inventrack-desplegar \
+            --comment "Deploy ${TAG:0:7} desde GitHub Actions" \
+            --parameters "tag=${TAG}" \
+            --timeout-seconds 600 \
+            --cloud-watch-output-config CloudWatchOutputEnabled=true,CloudWatchLogGroupName=/inventrack/despliegues \
+            --query Command.CommandId --output text)
+          echo "Comando SSM: $CMD_ID"
+          STATUS=Pending
+          for i in $(seq 1 90); do
+            STATUS=$(aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "${{ vars.INSTANCE_ID }}" --query Status --output text 2>/dev/null || echo Pending)
+            case "$STATUS" in
+              Success|Failed|Cancelled|TimedOut|DeliveryTimedOut|ExecutionTimedOut|Undeliverable|Terminated) break ;;
+            esac
+            sleep 10
+          done
+          # Solo las ultimas 15 lineas escritas por log() de lib.sh (formato "2026-01-01T00:00:00Z [script] ...").
+          aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "${{ vars.INSTANCE_ID }}" \
+            --query StandardOutputContent --output text 2>/dev/null \
+            | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z \[[A-Za-z0-9._-]+\] ' | tail -n 15 || true
+          echo "Estado final: $STATUS"
+          echo "Salida completa: CloudWatch Logs /inventrack/despliegues (comando $CMD_ID)"
+          [ "$STATUS" = "Success" ]
+
+      - name: Prueba de humo
+        run: |
+          for i in $(seq 1 10); do
+            # deploy.sh ya verifico que la version nueva quedo saludable (o hizo rollback y fallo el paso anterior).
+            if curl -fsS "${{ vars.APP_URL }}/api/health" | tee /tmp/health.json | grep -q '"status":"ok"'; then
+              echo "Version ${TAG:0:7} en produccion y saludable desde internet" && exit 0
+            fi
+            sleep 6
+          done
+          echo "La prueba de humo fallo"; cat /tmp/health.json || true; exit 1
+
+      - name: Resumen
+        if: always()
+        run: |
+          {
+            echo "### Despliegue ${TAG:0:7}"
+            echo "- URL: ${{ vars.APP_URL }}"
+            echo "- Imagen: ${{ vars.ECR_REPOSITORY }}:${TAG}"
+          } >> "$GITHUB_STEP_SUMMARY"

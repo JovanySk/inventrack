@@ -111,6 +111,7 @@ CREATE INDEX IF NOT EXISTS idx_auditoria_entidad ON registros_auditoria(tipo_ent
 CREATE INDEX IF NOT EXISTS idx_productos_categoria ON productos(categoria_id);
 CREATE INDEX IF NOT EXISTS idx_movimientos_producto ON movimientos_inventario(producto_id);
 CREATE INDEX IF NOT EXISTS idx_movimientos_fecha_creacion ON movimientos_inventario(fecha_creacion DESC);
+CREATE INDEX IF NOT EXISTS idx_movimientos_producto_tipo_fecha ON movimientos_inventario(producto_id, tipo, fecha_creacion DESC);
 CREATE INDEX IF NOT EXISTS idx_productos_existencia ON productos(existencia);
 
 -- Trigger para actualizar fecha_actualizacion

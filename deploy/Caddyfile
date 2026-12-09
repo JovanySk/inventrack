@@ -1,0 +1,53 @@
+{
+	email {$ACME_EMAIL}
+	servers {
+		protocols h1 h2
+	}
+}
+
+{$DOMAIN} {
+	encode zstd gzip
+
+	# Limite del cuerpo de las peticiones. La importacion XML acepta archivos de hasta 2 MB
+	# (src/pages/api/xml/index.ts) y llega como multipart, que agrega cabeceras: se le dan 3 MB.
+	@importacion_xml path /api/xml /api/xml/*
+	@resto not path /api/xml /api/xml/*
+	request_body @importacion_xml {
+		max_size 3MB
+	}
+	request_body @resto {
+		max_size 2MB
+	}
+
+	# `defer` aplica las cabeceras despues de recibir la respuesta de la app, asi estas reemplazan
+	# a las que la app pone por su cuenta (por ejemplo su propia Content-Security-Policy).
+	# CSP: todo se sirve desde el mismo origen (fuentes de @fontsource empaquetadas, imagenes locales).
+	# 'unsafe-inline' en script-src es necesario por los scripts en linea de Astro (islas y <script>).
+	# PENDIENTE (cambio en la app, no aqui): con 'unsafe-inline' la CSP no frena scripts inyectados.
+	# Para quitarlo: pasar el <script is:inline> de src/pages/login.astro a script normal, poner
+	# vite.build.assetsInlineLimit = 0 (Astro no incrusta scripts chicos) y probar todas las paginas.
+	# img-src data: por los iconos SVG en linea del CSS; blob: por la descarga del XML exportado.
+	header {
+		defer
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'; upgrade-insecure-requests"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+		Cross-Origin-Opener-Policy "same-origin"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+		-X-Powered-By
+	}
+
+	reverse_proxy app:3000 {
+		health_uri /api/health
+		health_interval 30s
+	}
+
+	# Log de accesos en JSON (CloudWatch cuenta las respuestas 5xx)
+	log {
+		output stdout
+		format json
+	}
+}
