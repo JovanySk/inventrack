@@ -21,7 +21,8 @@ terraform {
   }
 
   # Estado remoto en S3 (cifrado, versionado, privado) con bloqueo nativo.
-  # El bucket se crea una sola vez con infra/bootstrap.sh.
+  # El bucket se crea una sola vez, antes del primer init, con los comandos de
+  # docs/aws/ARQUITECTURA.md (seccion "Como reproducirla"). El ID de cuenta no es secreto.
   backend "s3" {
     bucket       = "inventrack-tfstate-773636830577"
     key          = "produccion/terraform.tfstate"

@@ -3,7 +3,7 @@ import Layout from '../layouts/Layout.astro';
 import { db } from '@/db';
 import { products, categories } from '@/db/schema';
 import { and, eq, sql } from 'drizzle-orm';
-import { renderLowStockAlertEmail, getEmailMode, getAlertRecipient, maskEmail } from '@/lib/email';
+import { renderLowStockAlertEmail, getEmailMode, getAlertRecipient } from '@/lib/email';
 import { canSeeAlertRecipient, canSendAlert } from '@/lib/permissions';
 import { sortByUrgency, stockLevel, suggestedOrder, restockSummary, availabilityPct, productImage, aisleLabel, unitLabel, LEVEL_LABEL } from '@/lib/catalog';
 
@@ -31,7 +31,7 @@ const mode = getEmailMode();
 // Permisos del JWT verificado por el middleware (no la cookie inventrack-role, que el cliente puede editar).
 const permissions = Astro.locals.permissions ?? [];
 // La cuenta demo es pública: sin product:update ni user:manage el destinatario se muestra enmascarado.
-const recipient = canSeeAlertRecipient(permissions) ? getAlertRecipient() : maskEmail(getAlertRecipient());
+const recipient = canSeeAlertRecipient(permissions) ? getAlertRecipient() : 'el correo del proveedor (oculto para tu rol)';
 const canSend = canSendAlert(permissions);
 const VISIBLE = 5;
 

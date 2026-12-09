@@ -2,8 +2,8 @@
 # Construir: docker build --build-arg APP_VERSION=$(git rev-parse --short HEAD) -t inventrack:local .
 # Variables de entorno de produccion: ver docs/aws/PRODUCCION_APP.md
 
-# Version menor fijada para builds reproducibles
-FROM node:20.19-alpine AS base
+# Node 22 LTS (Node 20 ya no recibe parches de seguridad)
+FROM node:22-alpine AS base
 WORKDIR /app
 
 # Dependencias completas (incluye las de desarrollo para el build)
@@ -24,6 +24,8 @@ RUN npm ci --omit=dev && npm cache clean --force
 
 # Imagen final: sin codigo fuente ni dependencias de desarrollo
 FROM base AS runtime
+# Parches de seguridad de Alpine al construir (openssl, musl, etc.): el escaneo de ECR debe quedar limpio
+RUN apk upgrade --no-cache
 
 ARG APP_VERSION=dev
 LABEL org.opencontainers.image.title="InvenTrack" \

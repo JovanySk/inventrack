@@ -1,64 +1,84 @@
-# InvenTrack en produccion (AWS): imagen y variables de entorno
+# InvenTrack en producción (AWS): imagen, variables de entorno y cuentas
+
+Este documento describe cómo se empaqueta la app y con qué configuración corre en el servidor. La infraestructura está en [ARQUITECTURA.md](ARQUITECTURA.md) y la operación en el [RUNBOOK](RUNBOOK.md).
 
 ## Imagen Docker
 
 ```bash
-docker build --build-arg APP_VERSION=$(git rev-parse --short HEAD) -t inventrack:local .
+docker build --provenance=false --build-arg APP_VERSION=$(git rev-parse HEAD) -t inventrack:local .
 ```
 
-- Multi-etapa sobre `node:20.19-alpine`: `deps` (npm ci) -> `build` (npm run build) -> `prod-deps` (npm ci --omit=dev) -> `runtime`.
-- La imagen final solo trae `dist/` (servidor + estaticos; `public/` ya se copia a `dist/client` en el build), `node_modules` de produccion, `package.json` y `db/` (SQL para inicializar RDS).
-- Corre como usuario `node` (no root), escucha en `0.0.0.0:3000`. Caddy publica el HTTPS; el contenedor no necesita exponer puertos al host.
-- `HEALTHCHECK` cada 30 s contra `http://127.0.0.1:3000/api/health` usando `fetch` de Node (sin curl). La misma ruta la consulta la Lambda cada 5 min, por lo que debe responder sin JWT.
-- `/api/health` responde solo `{ status, db, requestId }` (200 si la base responde, 503 si no). No publica la version ni el uptime. El `select 1` se cachea 10 s y las peticiones simultaneas comparten la misma consulta, asi que llamarla en bucle no satura el pool de conexiones.
-- Los logs salen por stdout en JSON (pino) y el driver `awslogs` los envia a CloudWatch Logs.
+- Multietapa sobre `node:20.19-alpine`: `deps` (`npm ci`) → `build` (`npm run build`) → `prod-deps` (`npm ci --omit=dev`) → `runtime`.
+- La imagen final solo trae `dist/` (servidor y estáticos; `public/` se copia a `dist/client` en el build), los `node_modules` de producción, `package.json` y `db/` (SQL para inicializar RDS). No incluye el código fuente ni las dependencias de desarrollo.
+- Corre como usuario `node` (no root) y escucha en `0.0.0.0:3000`. Caddy publica el HTTPS; el contenedor no expone puertos al host.
+- `HEALTHCHECK` cada 30 s contra `http://127.0.0.1:3000/api/health`, con el `fetch` de Node (sin curl). La misma ruta la consulta la Lambda cada 5 minutos, así que responde sin JWT.
+- `/api/health` responde solo `{ status, db, requestId }`: 200 si la base responde y 503 si no. No publica la versión ni el uptime. El `select 1` se cachea 10 s y las peticiones simultáneas comparten la consulta, así que llamarla en bucle no satura el pool.
+- Los logs salen por stdout en JSON (pino) y el driver `awslogs` los envía a CloudWatch Logs (`/inventrack/app`).
+- En CI la etiqueta es el SHA completo del commit (40 caracteres) y ECR la guarda como inmutable.
+- `--provenance=false` evita que Docker Desktop suba la imagen como índice OCI con atestación: así cada versión ocupa una sola entrada en ECR y la regla de retención cuenta versiones, no piezas.
+
+## Cómo corre en el servidor
+
+[`deploy/compose.yml`](../../deploy/compose.yml) levanta dos servicios en la red `interna` (`172.30.0.0/24`):
+
+| Servicio | Imagen | Endurecimiento |
+|---|---|---|
+| `app` | `<ecr>/inventrack:<sha>` | `read_only`, `tmpfs /tmp`, `no-new-privileges`, `cap_drop: ALL`, 512 MB, healthcheck, logs a `/inventrack/app` |
+| `caddy` | `caddy:2.8.4-alpine` | `read_only` (escribe solo en sus volúmenes), `cap_drop: ALL` + `NET_BIND_SERVICE`, 200 procesos, 128 MB, arranca cuando la app está `healthy` |
+
+Montajes de la app: el bundle de certificados de RDS (`/certs/rds-ca.pem`) y `/var/lib/inventrack/app-aws` en `/aws`, ambos de solo lectura.
 
 ## Variables de entorno
 
-| Variable | Para que sirve | Secreta | Valor en produccion |
-|---|---|---|---|
-| `DATABASE_URL` | Cadena de conexion a PostgreSQL (RDS 16). | Si (incluye contrasena) | `postgres://usuario:pass@<endpoint-rds>:5432/inventario_db` |
-| `DB_SSL_CA_FILE` | **Recomendada en RDS.** Ruta al bundle de certificados de RDS: cifra la conexion y verifica el certificado del servidor (`rejectUnauthorized=true`). Tiene prioridad sobre `DB_SSL`. | No | p. ej. `/certs/rds-ca.pem` (montado como volumen de solo lectura) |
-| `DB_SSL` | Solo si no se puede montar el bundle. `require` (o `true`/`1`) cifra la conexion pero **no** valida el certificado (`rejectUnauthorized=false`). `false`/`0`/`disable` o sin definir: sin TLS. Cualquier otro valor hace fallar el arranque. | No | Sin definir si se usa `DB_SSL_CA_FILE`; sin definir en local |
-| `DB_POOL_MAX` | Maximo de conexiones del pool de postgres.js. | No | `10` (por defecto) |
-| `JWT_SECRET` | Firma y verificacion de los JWT de sesion. | Si | Cadena aleatoria larga (32+ bytes) |
-| `EMAIL_MODE` | Canal de correo: `log` (solo registra), `resend` o `ses`. | No | `ses` |
-| `RESEND_API_KEY` | Llave de Resend; solo con `EMAIL_MODE=resend`. | Si | Sin definir al usar SES |
-| `SENDER_EMAIL` | Remitente de los correos (debe estar verificado en SES). | No | `alertas@<dominio>` |
-| `SENDER_NAME` | Nombre visible del remitente. | No | `InvenTrack` |
-| `ALERT_EMAIL` | Destinatario de las alertas de stock bajo. | No | Correo del administrador |
-| `APP_URL` | URL publica, usada en enlaces de los correos (confirmacion, etc.). | No | `https://<dominio>` |
-| `APP_VERSION` | Version desplegada; va en el campo `version` de cada linea de log (no se publica en `/api/health`). La fija el build con `--build-arg`. | No | SHA corto del commit |
-| `TRUST_PROXY` | Confiar en `X-Forwarded-For`/`X-Forwarded-Proto` de Caddy para IP real y esquema HTTPS. | No | `true` (solo detras de Caddy) |
-| `LOG_LEVEL` | Nivel de pino (`debug`, `info`, `warn`, `error`). | No | `info` |
-| `AWS_REGION` | Region de SES. Las credenciales salen del rol IAM de la instancia (sin llaves). | No | p. ej. `us-east-1` |
+`deploy.sh` escribe `/opt/inventrack/.env` en cada despliegue (con `umask 077`, solo root) a partir de SSM Parameter Store, y valida que ningún valor esté vacío y que `JWT_SECRET` tenga al menos 32 caracteres. `compose.yml` agrega las variables fijas.
 
-Fijadas por la imagen (no hace falta definirlas): `NODE_ENV=production`, `HOST=0.0.0.0`, `PORT=3000`.
+| Variable | Para qué sirve | Secreta | Valor en producción | Origen |
+|---|---|---|---|---|
+| `DATABASE_URL` | Conexión a PostgreSQL con el usuario de permisos mínimos | Sí | `postgres://inventrack_app:<pass>@<endpoint-rds>:5432/inventario_db` | `/inventrack/db_app_password` + `config/db_host` + `config/db_name` |
+| `DB_SSL_CA_FILE` | Cifra la conexión y verifica el certificado de RDS (`rejectUnauthorized=true`). Tiene prioridad sobre `DB_SSL`. | No | `/certs/rds-ca.pem` | `compose.yml` |
+| `DB_SSL` | Solo si no se puede montar el bundle: `require` cifra pero **no** valida el certificado. Cualquier valor no reconocido hace fallar el arranque. | No | Sin definir | — |
+| `DB_POOL_MAX` | Máximo de conexiones del pool de postgres.js | No | `10` (por defecto) | — |
+| `JWT_SECRET` | Firma y verificación de los JWT de sesión. En producción falla en cerrado si falta, si es corta o si es la clave de desarrollo. | Sí | 64 caracteres aleatorios | `/inventrack/jwt_secret` |
+| `APP_URL` | URL pública, usada en los enlaces de los correos | No | `https://inventrack.<ip>.sslip.io` | `config/app_url` |
+| `APP_VERSION` | Versión desplegada; aparece en el campo `version` de cada log (no en `/api/health`) | No | SHA del commit | `deploy.sh` |
+| `EMAIL_MODE` | Canal de correo: `log`, `resend` o `ses` | No | `ses` | `deploy.sh` |
+| `SENDER_EMAIL` / `SENDER_NAME` | Remitente (identidad verificada en SES) | No | correo de alertas / `InvenTrack` | `config/alert_email` |
+| `ALERT_EMAIL` | Destinatario de las alertas de stock bajo | No | correo de alertas | `config/alert_email` |
+| `AWS_REGION` | Región de SES | No | `us-east-2` | región de la instancia |
+| `AWS_CONFIG_FILE` | Perfil con `credential_process = cat /aws/ses.json` (credenciales temporales solo de SES) | No | `/aws/config` | `compose.yml` |
+| `AWS_EC2_METADATA_DISABLED` | El SDK no intenta usar IMDS | No | `true` | `compose.yml` |
+| `TRUST_PROXY` | Confiar en `X-Forwarded-For` y `X-Forwarded-Proto` de Caddy para la IP real | No | `true` | `compose.yml` |
+| `LOG_LEVEL` | Nivel de pino | No | `info` | `deploy.sh` |
+| `RESEND_API_KEY` | Llave de Resend; solo con `EMAIL_MODE=resend` | Sí | Sin definir | — |
 
-Notas:
+Fijadas por la imagen: `NODE_ENV=production`, `HOST=0.0.0.0` y `PORT=3000`.
 
-- Las variables secretas (`DATABASE_URL`, `JWT_SECRET`, `RESEND_API_KEY`) no van en el repositorio ni en la imagen; se cargan en la instancia (por ejemplo desde SSM Parameter Store o Secrets Manager) al levantar docker compose.
-- Con `EMAIL_MODE=ses` no se definen `AWS_ACCESS_KEY_ID` ni `AWS_SECRET_ACCESS_KEY`: el SDK toma las credenciales temporales del perfil de la instancia EC2 (IMDSv2). Si el contenedor corre en red bridge, el limite de saltos de IMDSv2 de la instancia debe ser 2.
-- En desarrollo nada de esto es obligatorio: `docker-compose.yml` y `npm run dev` siguen funcionando con `.env.example`.
+### Credenciales de AWS de la app
 
-## Cuentas semilla de `db/init.sql` (pendiente antes del primer despliegue)
+- La app **no** usa el rol de la instancia. La instancia tiene `http_put_response_hop_limit = 1` y la guardia de iptables `inventrack-imds-guard` rechaza el tráfico de los contenedores hacia 169.254.169.254, así que ningún contenedor puede leer las credenciales del rol del servidor.
+- En el host, [`deploy/app-credenciales.sh`](../../deploy/app-credenciales.sh) asume el rol `inventrack-app-correo` (parámetro `/inventrack/config/app_correo_role`) cada 15 minutos con un timer de systemd y escribe `ses.json` (formato de `credential_process`, duración de 1 hora, dueño `root:1000`, permisos 640). El SDK vuelve a leer el archivo cuando vencen.
+- El único permiso de ese rol es `ses:SendEmail` y `ses:SendRawEmail` con la condición `ses:FromAddress` igual al remitente configurado.
+- No se definen `AWS_ACCESS_KEY_ID` ni `AWS_SECRET_ACCESS_KEY` en ningún lado.
 
-`db/init.sql` crea tres usuarios con contrasenas publicadas en el repositorio:
-`admin@inventrack.com` / `admin123`, `empleado@inventrack.com` / `empleado123` y `demo@inventrack.com` / `demo123`.
-La imagen incluye `db/` y el script de inicializacion de RDS carga ese archivo (y `demo-seed.sql`) tal cual,
-asi que **sin un paso extra la base de produccion queda con un administrador de contrasena conocida**.
+## Cuentas en producción
 
-Mientras el script de despliegue no lo resuelva (separar los usuarios semilla en un seed solo de desarrollo,
-o crear el admin con una contrasena aleatoria guardada en SSM SecureString), justo despues de inicializar la base
-hay que ejecutar con el usuario maestro algo equivalente a:
+| Cuenta | Contraseña en producción | Quién la conoce |
+|---|---|---|
+| `demo@inventrack.com` (rol `demo`, solo lectura) | `demo123`, **pública a propósito** | Cualquiera: es la cuenta de la demo |
+| `admin@inventrack.com` | Aleatoria de 20 caracteres, en `/inventrack/cuentas/admin_password` (SecureString) | Solo el operador, por SSM |
+| `empleado@inventrack.com` | Aleatoria de 20 caracteres, en `/inventrack/cuentas/empleado_password` (SecureString) | Solo el operador, por SSM |
 
-```sql
--- Contrasena nueva para el admin (generarla aleatoria y guardarla en SSM, nunca en el repositorio)
-UPDATE usuarios SET hash_contrasena = crypt(:'admin_pass', gen_salt('bf', 10))
- WHERE correo_electronico = 'admin@inventrack.com';
--- Las cuentas de ejemplo no deben poder entrar: el trigger de soft delete las deja con esta_activo=false
--- y el login rechaza usuarios inactivos
-DELETE FROM usuarios WHERE correo_electronico IN ('empleado@inventrack.com', 'demo@inventrack.com');
+[`db/init.sql`](../../db/init.sql) crea las tres cuentas con contraseñas de desarrollo (`admin123`, `empleado123`, `demo123`). En producción, [`deploy/db-init.sh`](../../deploy/db-init.sh) reemplaza en **cada despliegue** las contraseñas de admin y empleado por las de SSM, así que las de desarrollo nunca sirven en producción. El botón de acceso rápido de Administrador del login no aparece en producción (solo con `npm run dev` o `SHOW_ADMIN_DEMO=true`).
+
+`db-init.sh` carga `init.sql` y `demo-seed.sql` **solo si la base está vacía** (no existe la tabla `productos`). El catálogo de demostración (52 productos, 7 pasillos y unos 1,000 movimientos) se carga en producción a propósito, porque el sitio es una demo pública. En los despliegues siguientes solo se aplican las migraciones de `db/migrations/`, que son idempotentes.
+
+Para leer una contraseña de producción (solo el operador):
+
+```bash
+aws ssm get-parameter --name /inventrack/cuentas/admin_password --with-decryption \
+  --query Parameter.Value --output text --region us-east-2
 ```
 
-`demo-seed.sql` (productos y movimientos de ejemplo) tampoco deberia cargarse en produccion salvo que se pida de forma explicita.
+## Desarrollo local
+
+Nada de esto es obligatorio en local: `npm run dev` con un `.env` mínimo y `docker-compose.yml` siguen funcionando (ver el [README](../../README.md#desarrollo-local)). `docker-compose.prod.yml` es un archivo antiguo que ya no se usa; la producción usa `deploy/compose.yml`.
