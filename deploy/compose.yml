@@ -1,0 +1,93 @@
+# Produccion en EC2: la app detras de Caddy (HTTPS automatico).
+# La base de datos es Amazon RDS; los logs van a CloudWatch Logs.
+name: inventrack
+
+services:
+  app:
+    image: ${IMAGE}
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DB_SSL_CA_FILE: /certs/rds-ca.pem
+      TRUST_PROXY: "true"
+      NODE_ENV: production
+      # Credenciales de AWS solo para SES: las escribe en el host app-credenciales.sh (rol app_correo)
+      # y el SDK las lee con credential_process. Ningun contenedor llega a IMDS (hop limit 1 y
+      # guardia de iptables), asi que la app nunca ve el rol de la instancia.
+      AWS_CONFIG_FILE: /aws/config
+      AWS_EC2_METADATA_DISABLED: "true"
+    volumes:
+      - ./rds-ca.pem:/certs/rds-ca.pem:ro
+      - /var/lib/inventrack/app-aws:/aws:ro
+    expose:
+      - "3000"
+    networks:
+      - interna
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    mem_limit: 512m
+    logging:
+      driver: awslogs
+      options:
+        awslogs-region: ${AWS_REGION}
+        awslogs-group: /inventrack/app
+        awslogs-stream: app
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  caddy:
+    # Version exacta: una actualizacion de Caddy entra solo con un cambio revisado en git
+    image: caddy:2.8.4-alpine
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    networks:
+      - interna
+    environment:
+      DOMAIN: ${DOMAIN}
+      ACME_EMAIL: ${ACME_EMAIL}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    # Sistema de archivos de solo lectura: solo /data y /config (volumenes) y /tmp (memoria) se escriben
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    pids_limit: 200
+    mem_limit: 128m
+    logging:
+      driver: awslogs
+      options:
+        awslogs-region: ${AWS_REGION}
+        awslogs-group: /inventrack/caddy
+        awslogs-stream: caddy
+
+# Red propia con subred fija (nombre nuevo para no chocar con la red "default" ya creada).
+# La guardia de IMDS (host-hardening.sh) bloquea a todos los contenedores, sin excepciones por IP.
+networks:
+  interna:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  caddy_data:
+  caddy_config:

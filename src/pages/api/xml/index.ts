@@ -1,4 +1,5 @@
 import type { APIRoute } from 'astro';
+import { serverError } from '@/lib/http';
 import { db } from '@/db';
 import { products, categories } from '@/db/schema';
 import { asc } from 'drizzle-orm';
@@ -6,7 +7,7 @@ import { exportToXml, importFromXml } from '@/lib/xml';
 import { logger } from '@/lib/logger';
 
 // GET → exportar inventario completo como XML
-export const GET: APIRoute = async () => {
+export const GET: APIRoute = async (context) => {
   try {
     const allProducts   = await db.select().from(products).orderBy(asc(products.name));
     const allCategories = await db.select().from(categories);
@@ -21,9 +22,8 @@ export const GET: APIRoute = async () => {
         'Content-Disposition': `attachment; filename="${filename}"`,
       },
     });
-  } catch (err: any) {
-    logger.error({ err, path: '/api/xml (GET)' }, 'Error exporting XML');
-    return new Response(JSON.stringify({ error: err.message }), { status: 500 });
+  } catch (err) {
+    return serverError(err, context, 'Error exportando XML');
   }
 };
 

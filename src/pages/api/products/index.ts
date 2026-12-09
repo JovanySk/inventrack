@@ -1,4 +1,5 @@
 import type { APIRoute } from 'astro';
+import { isDuplicateSku, jsonError, serverError } from '@/lib/http';
 import { db } from '@/db';
 import { products, categories, stockMovements, auditLogs } from '@/db/schema';
 import { eq, asc, sql, ilike, or, and } from 'drizzle-orm';
@@ -7,7 +8,8 @@ import { logger } from '@/lib/logger';
 
 import { validateProductBody } from '@/lib/validation';
 
-export const GET: APIRoute = async ({ url }) => {
+export const GET: APIRoute = async (context) => {
+  const { url } = context;
   try {
     const search     = url.searchParams.get('search')?.trim() ?? '';
     const categoryId = url.searchParams.get('category');
@@ -55,13 +57,13 @@ export const GET: APIRoute = async ({ url }) => {
     return new Response(JSON.stringify(rows), {
       headers: { 'Content-Type': 'application/json' },
     });
-  } catch (err: any) {
-    logger.error({ err, path: '/api/products (GET)' }, 'Error fetching products');
-    return new Response(JSON.stringify({ error: err.message }), { status: 500 });
+  } catch (err) {
+    return serverError(err, context, 'Error consultando productos');
   }
 };
 
-export const POST: APIRoute = async ({ request, locals }) => {
+export const POST: APIRoute = async (context) => {
+  const { request, locals } = context;
   try {
     const body = await request.json();
 
@@ -127,8 +129,9 @@ export const POST: APIRoute = async ({ request, locals }) => {
     }
 
     return new Response(JSON.stringify(product), { status: 201 });
-  } catch (err: any) {
-    logger.error({ err, path: '/api/products (POST)' }, 'Error creating product');
-    return new Response(JSON.stringify({ error: err.message }), { status: 500 });
+  } catch (err) {
+    // SKU repetido (codigo_sku UNIQUE): es un error del usuario, no del servidor
+    if (isDuplicateSku(err)) return jsonError('Ya existe un producto con ese SKU', 409);
+    return serverError(err, context, 'Error creando producto');
   }
 };

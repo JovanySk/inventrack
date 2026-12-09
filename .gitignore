@@ -4,3 +4,10 @@ dist/
 .env.production
 .env.local
 .env.development
+
+# Terraform
+infra/.terraform/
+infra/.build/
+infra/*.tfstate*
+infra/terraform.tfvars
+infra/*.tfplan

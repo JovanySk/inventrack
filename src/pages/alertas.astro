@@ -4,6 +4,7 @@ import { db } from '@/db';
 import { products, categories } from '@/db/schema';
 import { and, eq, sql } from 'drizzle-orm';
 import { renderLowStockAlertEmail, getEmailMode, getAlertRecipient } from '@/lib/email';
+import { canSeeAlertRecipient, canSendAlert } from '@/lib/permissions';
 import { sortByUrgency, stockLevel, suggestedOrder, restockSummary, availabilityPct, productImage, aisleLabel, unitLabel, LEVEL_LABEL } from '@/lib/catalog';
 
 type Row = { id: number; name: string; sku: string | null; stock: number; minStock: number; unit: string | null; price: string; image: string | null; categoryId: number | null; categoryName: string | null };
@@ -27,8 +28,11 @@ const items = sortByUrgency(lowStock.map(p => ({ ...p, sku: p.sku ?? '', unit: p
 const summary = restockSummary(items);
 const email = renderLowStockAlertEmail(items);
 const mode = getEmailMode();
-const recipient = getAlertRecipient();
-const role = Astro.cookies.get('inventrack-role')?.value || 'demo';
+// Permisos del JWT verificado por el middleware (no la cookie inventrack-role, que el cliente puede editar).
+const permissions = Astro.locals.permissions ?? [];
+// La cuenta demo es pública: sin product:update ni user:manage el destinatario se muestra enmascarado.
+const recipient = canSeeAlertRecipient(permissions) ? getAlertRecipient() : 'el correo del proveedor (oculto para tu rol)';
+const canSend = canSendAlert(permissions);
 const VISIBLE = 5;
 
 const money0 = (n: number) => n.toLocaleString('es-MX', { style: 'currency', currency: 'MXN', maximumFractionDigits: 0 });
@@ -77,7 +81,7 @@ const today = new Date().toLocaleDateString('es-MX', { day: 'numeric', month: 'l
 
     .mode { display: flex; align-items: center; gap: 8px; font-size: 13.5px; color: var(--steel); margin-bottom: 14px; }
     .mode i { width: 9px; height: 9px; border-radius: 50%; background: var(--green); }
-    .mode.resend i { background: var(--yellow-deep); }
+    .mode.resend i, .mode.ses i { background: var(--yellow-deep); }
     .mail { background: #fff; border: 2px solid var(--ink); }
     .mail-top { background: var(--ink); padding: 16px 20px; }
     .mail-body { padding: 18px 20px 22px; }
@@ -167,7 +171,7 @@ const today = new Date().toLocaleDateString('es-MX', { day: 'numeric', month: 'l
       <div class="sec-head">
         <h2 class="sec-title">Correo al proveedor</h2>
       </div>
-      <div class={`mode ${mode}`}><i></i>{mode === 'resend' ? `Envío por Resend a ${recipient}` : 'Modo registro: el correo se guarda en el log, no se envía'}</div>
+      <div class={`mode ${mode}`}><i></i>{mode === 'resend' ? `Envío por Resend a ${recipient}` : mode === 'ses' ? `Envío por Amazon SES a ${recipient}` : 'Modo registro: el correo se guarda en el log, no se envía'}</div>
       <div class="mail">
         <div class="mail-top"><span class="logo sm" aria-hidden="true"><b>INVEN</b><span>TRACK</span></span></div>
         <div class="mail-body">
@@ -181,10 +185,10 @@ const today = new Date().toLocaleDateString('es-MX', { day: 'numeric', month: 'l
           <div class="mail-total"><span class="k">Total estimado</span><span class="v">{money0(summary.cost)} MXN</span></div>
         </div>
       </div>
-      {role !== 'demo' && items.length > 0 && (
+      {canSend && items.length > 0 && (
         <button id="sendAlert" class="btn btn-primary btn-block send-btn">Generar alerta por correo</button>
       )}
-      {role === 'demo' && <p class="hint" style="margin-top:12px">Tu rol es de solo lectura: un administrador puede generar la alerta.</p>}
+      {!canSend && <p class="hint" style="margin-top:12px">Tu rol es de solo lectura: un administrador puede generar la alerta.</p>}
       <details class="raw">
         <summary>Ver el correo HTML completo</summary>
         <iframe class="mail-frame" title="Vista previa del correo de alerta" srcdoc={email.html} sandbox="" loading="lazy"></iframe>

@@ -1,11 +1,13 @@
 import type { APIRoute } from 'astro';
+import { serverError } from '@/lib/http';
 import { db } from '@/db';
 import { products, stockMovements } from '@/db/schema';
 import { eq, desc } from 'drizzle-orm';
 import { sendLowStockAlert } from '@/lib/email';
 import { logger } from '@/lib/logger';
 
-export const GET: APIRoute = async ({ url }) => {
+export const GET: APIRoute = async (context) => {
+  const { url } = context;
   try {
     const productId = url.searchParams.get('productId');
     const limit     = parseInt(url.searchParams.get('limit') ?? '50');
@@ -54,13 +56,13 @@ export const GET: APIRoute = async ({ url }) => {
     return new Response(JSON.stringify(rows), {
       headers: { 'Content-Type': 'application/json' },
     });
-  } catch (err: any) {
-    logger.error({ err, path: '/api/movements (GET)' }, 'Error fetching movements');
-    return new Response(JSON.stringify({ error: err.message }), { status: 500 });
+  } catch (err) {
+    return serverError(err, context, 'Error consultando movimientos');
   }
 };
 
-export const POST: APIRoute = async ({ request }) => {
+export const POST: APIRoute = async (context) => {
+  const { request } = context;
   try {
     const { productId, type, quantity, reason } = await request.json();
 
@@ -144,7 +146,9 @@ export const POST: APIRoute = async ({ request }) => {
 
     return new Response(JSON.stringify({ movement: result.movement, newStock: result.newStock }), { status: 201 });
   } catch (err: any) {
-    logger.error({ err, path: '/api/movements (POST)' }, 'Error processing movement');
-    return new Response(JSON.stringify({ error: err.message }), { status: 500 });
+    if (err?.message === 'PRODUCT_NOT_FOUND') {
+      return new Response(JSON.stringify({ error: 'Producto no encontrado' }), { status: 404 });
+    }
+    return serverError(err, context, 'Error registrando movimiento');
   }
 };

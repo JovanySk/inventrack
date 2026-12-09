@@ -11,7 +11,9 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: postgres://inventario:secret123@db:5432/inventario_db
-      JWT_SECRET: ${JWT_SECRET:-super_secret_dev_key_only}
+      # Obligatorio: la imagen corre con NODE_ENV=production y ahí no hay clave por defecto
+      # (mínimo 32 caracteres; ver src/lib/jwtSecret.ts).
+      JWT_SECRET: ${JWT_SECRET:?Define JWT_SECRET (32+ caracteres) en .env}
       # ─── Email SMTP (Hostinger) ───
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-465}

@@ -1,0 +1,5 @@
+# Scripts que corren en Linux: siempre con fin de linea LF
+*.sh text eol=lf
+*.tftpl text eol=lf
+deploy/** text eol=lf
+infra/lambda/*.py text eol=lf

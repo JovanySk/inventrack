@@ -244,7 +244,8 @@ import Layout from '../layouts/Layout.astro';
       // ── KPIs ──
       countUp(k('value'), t.totalValue, wholeMoney);
       k('valueFoot').textContent = 'MXN en ' + int(t.totalUnits) + ' unidades' +
-        (t.exchangeRate ? ' · aprox. ' + Number(t.totalValueUsd).toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }) + ' USD' : '');
+        (t.exchangeRate ? ' · aprox. ' + Number(t.totalValueUsd).toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }) + ' USD' +
+          (t.exchangeRateStale ? ' (tipo de cambio desactualizado)' : '') : '');
       countUp(k('products'), t.totalProducts, n => int(Math.round(n)));
       k('productsFoot').textContent = 'en ' + cats.length + ' pasillos';
       countUp(k('low'), t.lowStockCount, n => int(Math.round(n)));

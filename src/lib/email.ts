@@ -1,9 +1,10 @@
 // ═══════════════════════════════════════════════════════
 // ⚡ InvenTrack — Sistema de Email Profesional
-// 📧 Resend API — inventracx.cloud
+// 📧 Resend API / Amazon SES — inventracx.cloud
 // ═══════════════════════════════════════════════════════
 
 import { Resend } from 'resend';
+import { logger } from './logger';
 
 export interface LowStockProduct {
   id: number;
@@ -18,10 +19,15 @@ export interface LowStockProduct {
 // Sin RESEND_API_KEY el modo es "log": no se envía ningún correo, solo se
 // escribe destinatario, asunto y texto en la consola del servidor.
 // EMAIL_MODE=log fuerza ese modo aunque exista una API key (util en demos).
-export type EmailMode = 'resend' | 'log';
+// EMAIL_MODE=ses envía con Amazon SES (API v2) usando la cadena de credenciales
+// por defecto del SDK: en EC2 es el rol IAM de la instancia, nunca llaves en código.
+// La región sale de AWS_REGION o AWS_DEFAULT_REGION.
+export type EmailMode = 'resend' | 'ses' | 'log';
 
 export function getEmailMode(): EmailMode {
-  if ((process.env.EMAIL_MODE ?? '').toLowerCase() === 'log') return 'log';
+  const mode = (process.env.EMAIL_MODE ?? '').trim().toLowerCase();
+  if (mode === 'log') return 'log';
+  if (mode === 'ses') return 'ses';
   return process.env.RESEND_API_KEY ? 'resend' : 'log';
 }
 
@@ -29,15 +35,88 @@ export function getAlertRecipient(): string {
   return process.env.ALERT_EMAIL ?? 'admin@inventracx.cloud';
 }
 
+// Enmascara un correo para mostrarlo a quien no debe conocerlo: 'admin@empresa.com' -> 'a***@empresa.com'.
+// La cuenta demo es pública, así que la página /alertas no debe revelar el destinatario real.
+export function maskEmail(email: string): string {
+  const at = email.lastIndexOf('@');
+  if (at <= 0) return '***';
+  return `${email[0]}***${email.slice(at)}`;
+}
+
 function getResendClient(): Resend | null {
-  if (getEmailMode() === 'log') return null;
+  if (getEmailMode() !== 'resend') return null;
   return new Resend(process.env.RESEND_API_KEY);
+}
+
+// ─── Amazon SES ───
+// El SDK se importa de forma perezosa: en modo log o resend nunca se carga.
+// El cliente se reutiliza entre envíos (se crea una sola vez por región).
+type SesModule = typeof import('@aws-sdk/client-sesv2');
+let sesClient: { region: string | undefined; client: InstanceType<SesModule['SESv2Client']>; mod: SesModule } | null = null;
+
+export function getAwsRegion(): string | undefined {
+  return process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || undefined;
+}
+
+async function getSesClient() {
+  const region = getAwsRegion();
+  if (!sesClient || sesClient.region !== region) {
+    const mod = await import('@aws-sdk/client-sesv2');
+    // Sin credenciales explícitas: el SDK usa la cadena por defecto (rol IAM de la instancia).
+    sesClient = { region, client: new mod.SESv2Client(region ? { region } : {}), mod };
+  }
+  return sesClient;
+}
+
+/** Arma el remitente "Nombre <correo>"; si el nombre trae acentos lo codifica (RFC 2047) como pide SES. */
+export function formatSender(name: string, email: string): string {
+  const clean = name.replace(/["\\\r\n<>]/g, '').trim();
+  if (!clean) return email;
+  const display = /^[\x20-\x7e]*$/.test(clean)
+    ? `"${clean}"`
+    : `=?UTF-8?B?${Buffer.from(clean, 'utf-8').toString('base64')}?=`;
+  return `${display} <${email}>`;
+}
+
+async function sendWithSes(from: string, to: string, subject: string, html: string, text: string): Promise<boolean> {
+  try {
+    const { client, mod } = await getSesClient();
+    const out = await client.send(new mod.SendEmailCommand({
+      FromEmailAddress: from,
+      Destination: { ToAddresses: [to] },
+      Content: {
+        Simple: {
+          Subject: { Data: subject, Charset: 'UTF-8' },
+          Body: {
+            Html: { Data: html, Charset: 'UTF-8' },
+            Text: { Data: text, Charset: 'UTF-8' },
+          },
+        },
+      },
+    }));
+    logger.info({ messageId: out.MessageId }, '[Email] Enviado con SES');
+    return true;
+  } catch (err: any) {
+    // Sin destinatario ni mensaje del error (puede incluir direcciones): solo tipo y estado HTTP.
+    logger.error({
+      err: { name: err?.name ?? 'Error', httpStatusCode: err?.$metadata?.httpStatusCode, requestId: err?.$metadata?.requestId },
+      region: getAwsRegion() ?? null,
+    }, '[Email] Error enviando con SES');
+    return false;
+  }
 }
 
 // ─── Envío genérico ───
 async function sendEmail(to: string, subject: string, html: string, text: string): Promise<boolean> {
+  const senderName = process.env.SENDER_NAME || 'InvenTrack';
+  const senderEmail = process.env.SENDER_EMAIL || 'noreply@inventracx.cloud';
+
+  if (getEmailMode() === 'ses') {
+    return sendWithSes(formatSender(senderName, senderEmail), to, subject, html, text);
+  }
+
   const resend = getResendClient();
-  const from = `${process.env.SENDER_NAME || 'InvenTrack'} <${process.env.SENDER_EMAIL || 'noreply@inventracx.cloud'}>`;
+  const from = `${senderName} <${senderEmail}>`;
 
   if (!resend) {
     console.log('[Email] modo log: no se envió ningún correo');

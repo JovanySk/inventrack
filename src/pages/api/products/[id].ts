@@ -1,4 +1,5 @@
 import type { APIRoute } from 'astro';
+import { isDuplicateSku, jsonError, serverError } from '@/lib/http';
 import { db } from '@/db';
 import { products, stockMovements, auditLogs } from '@/db/schema';
 import { eq, and } from 'drizzle-orm';
@@ -7,22 +8,31 @@ import { logger } from '@/lib/logger';
 
 import { validateProductBody } from '@/lib/validation';
 
-export const GET: APIRoute = async ({ params }) => {
+// ID estricto: solo dígitos. parseInt('1.0') o parseInt('1abc') devolverían 1.
+function parseProductId(raw: string | undefined): number | null {
+  if (!raw || !/^\d+$/.test(raw)) return null;
+  const id = Number(raw);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+export const GET: APIRoute = async (context) => {
+  const { params } = context;
   try {
-    const id = parseInt(params.id!);
+    const id = parseProductId(params.id);
+    if (id === null) return jsonError('ID inválido', 400);
     const [product] = await db.select().from(products).where(and(eq(products.id, id), eq(products.isActive, true)));
     if (!product) return new Response(JSON.stringify({ error: 'Producto no encontrado o eliminado' }), { status: 404 });
     return new Response(JSON.stringify(product));
-  } catch (err: any) {
-    logger.error({ err, path: '/api/products/[id] (GET)' }, 'Error fetching product');
-    return new Response(JSON.stringify({ error: err.message }), { status: 500 });
+  } catch (err) {
+    return serverError(err, context, 'Error consultando producto');
   }
 };
 
-export const PUT: APIRoute = async ({ params, request, locals }) => {
+export const PUT: APIRoute = async (context) => {
+  const { params, request, locals } = context;
   try {
-    const id   = parseInt(params.id!);
-    if (isNaN(id)) return new Response(JSON.stringify({ error: 'ID inválido' }), { status: 400 });
+    const id = parseProductId(params.id);
+    if (id === null) return jsonError('ID inválido', 400);
 
     const body = await request.json();
 
@@ -93,16 +103,18 @@ export const PUT: APIRoute = async ({ params, request, locals }) => {
     }
 
     return new Response(JSON.stringify(updated));
-  } catch (err: any) {
-    logger.error({ err, path: '/api/products/[id] (PUT)' }, 'Error updating product');
-    return new Response(JSON.stringify({ error: err.message }), { status: 500 });
+  } catch (err) {
+    // SKU repetido (codigo_sku UNIQUE): es un error del usuario, no del servidor
+    if (isDuplicateSku(err)) return jsonError('Ya existe un producto con ese SKU', 409);
+    return serverError(err, context, 'Error actualizando producto');
   }
 };
 
-export const DELETE: APIRoute = async ({ params, locals }) => {
+export const DELETE: APIRoute = async (context) => {
+  const { params, locals } = context;
   try {
-    const id = parseInt(params.id!);
-    if (isNaN(id)) return new Response(JSON.stringify({ error: 'ID inválido' }), { status: 400 });
+    const id = parseProductId(params.id);
+    if (id === null) return jsonError('ID inválido', 400);
 
     const [oldProduct] = await db.select().from(products).where(eq(products.id, id));
     if (!oldProduct) return new Response(JSON.stringify({ error: 'Producto no encontrado' }), { status: 404 });
@@ -125,8 +137,7 @@ export const DELETE: APIRoute = async ({ params, locals }) => {
     }
 
     return new Response(JSON.stringify({ ok: true, id }));
-  } catch (err: any) {
-    logger.error({ err, path: '/api/products/[id] (DELETE)' }, 'Error deleting product');
-    return new Response(JSON.stringify({ error: err.message }), { status: 500 });
+  } catch (err) {
+    return serverError(err, context, 'Error eliminando producto');
   }
 };
