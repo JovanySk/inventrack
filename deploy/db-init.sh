@@ -64,7 +64,7 @@ psql -v ON_ERROR_STOP=1 -q -v db_name="$DB_NAME" <<'SQL'
 \getenv app_pass APP_PASS
 SELECT format('CREATE ROLE inventrack_app LOGIN PASSWORD %L', :'app_pass')
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'inventrack_app') \gexec
-ALTER ROLE inventrack_app WITH LOGIN PASSWORD :'app_pass' NOSUPERUSER NOCREATEDB NOCREATEROLE CONNECTION LIMIT 20;
+ALTER ROLE inventrack_app WITH LOGIN PASSWORD :'app_pass' NOCREATEDB NOCREATEROLE CONNECTION LIMIT 20;
 GRANT CONNECT ON DATABASE :"db_name" TO inventrack_app;
 GRANT USAGE ON SCHEMA public TO inventrack_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO inventrack_app;
