@@ -159,7 +159,7 @@ sequenceDiagram
 
 Puntos clave:
 
-- **Sin llaves de AWS en GitHub.** La política de confianza del rol `inventrack-github-deploy` exige `sub = repo:JovanySk/inventrack:environment:produccion` y `job_workflow_ref = .../deploy.yml@refs/heads/main` ([`infra/cicd.tf`](infra/cicd.tf)). Además, el ambiente `produccion` de GitHub tiene una regla que limita qué ramas pueden desplegar.
+- **Sin llaves de AWS en GitHub.** La política de confianza del rol `inventrack-github-deploy` exige `aud = sts.amazonaws.com` y `sub = repo:JovanySk/inventrack:environment:produccion` ([`infra/cicd.tf`](infra/cicd.tf)), y el ambiente `produccion` de GitHub solo acepta despliegues desde `main`. (STS solo evalúa `aud` y `sub` de los tokens de GitHub; una condición sobre `job_workflow_ref` bloqueó el primer despliegue y se retiró.)
 - **El servidor solo acepta un comando.** El documento SSM `inventrack-desplegar` ejecuta `deploy.sh` con un parámetro que debe cumplir `^[0-9a-f]{40}$`. No hay forma de inyectar otro comando.
 - **GitHub no puede escribir scripts que corren como root.** Solo Terraform sube los archivos de `deploy/`; el workflow verifica que S3 coincida con el commit.
 - **Rollback automático** (implementado; todavía no se ha forzado uno en producción). Si la versión nueva no queda saludable en 2 minutos, [`deploy/deploy.sh`](deploy/deploy.sh) regresa a la imagen y la configuración anteriores. Las migraciones corren antes de tocar los contenedores: si fallan, la versión actual sigue arriba.

@@ -23,16 +23,8 @@ data "aws_iam_policy_document" "github_confianza" {
       variable = "token.actions.githubusercontent.com:sub"
       values   = ["repo:${var.github_repo}:environment:produccion"]
     }
-    # Ademas, solo el workflow deploy.yml de la rama main (un workflow nuevo o de otra rama que
-    # use el ambiente produccion no puede asumir el rol). GitHub incluye job_workflow_ref en todos
-    # los tokens (en un workflow normal es igual a workflow_ref) y STS lo acepta como llave de
-    # condicion para token.actions.githubusercontent.com. Con sub de tipo environment el token no
-    # trae la rama en sub, por eso la rama se exige aqui.
-    condition {
-      test     = "StringLike"
-      variable = "token.actions.githubusercontent.com:job_workflow_ref"
-      values   = ["${var.github_repo}/.github/workflows/deploy.yml@refs/heads/main"]
-    }
+    # La rama se controla en GitHub: el ambiente "produccion" solo acepta despliegues desde main
+    # (deployment branch policy). STS solo evalua aud y sub de los tokens de GitHub.
   }
 }
 
